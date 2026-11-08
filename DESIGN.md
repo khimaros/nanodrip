@@ -82,6 +82,19 @@ encrypts the link before using control because Android does that implicitly.
   empty request.
 - `/api/readings` is streamed a page at a time: long history as JSON does not fit
   in memory, and building it in one piece crashed the device.
+- the server takes 4 connections and at most 2 history downloads; more get a 503.
+  a slow or sleeping client holds a download for as long as each write makes
+  progress, and 4 of them used to lock everyone out. the page fetches the whole
+  history once, then only the newest readings plus the last one it holds, and
+  falls back to the whole history when that one does not line up (a backfill).
+  refreshes never overlap, so a slow link cannot pile up downloads.
+- each read and write has a timeout, but a client trickling bytes would beat
+  those, so a request has 5 s in all and a download 5 minutes.
+- the watchdog restarts the board when the radio loop stops for 10 minutes, or
+  when a paired board has had no reading for 30. the second covers scans that
+  stopped seeing a sensor a reboot found at once; a sensor that is really away
+  costs a reboot every 30 minutes, which loses nothing. scans do not filter
+  duplicates, so a stale controller list cannot hide the sensor.
 - MQTT uses a short connection per flush at QoS 1, and unconfirmed messages stay
   queued (up to one day). retained values live on `glucose` only. topics carry the
   sensor so two sensors cannot overwrite each other's retained value, at the cost
@@ -90,6 +103,11 @@ encrypts the link before using control because Android does that implicitly.
   fetching again only when the count in `/api/status` changes, with one request
   at a time. tags work the same way through `tag_revision`. range changes need no request. the group chosen for targets lives in
   the browser's `localStorage`, and the published figures live in the page.
+- what lies ahead is never fitted as a line beyond 30 minutes: glucose follows
+  meals, not trends. the rest of the day and the next 12 hours of a score are
+  built from the user's own earlier days and shown as a spread. the score looks
+  back only 3 days, because a week that is improving makes older days misleading,
+  and only 12 hours ahead, past which the window is mostly a replayed day.
 - the page never loads anything from outside, so it works offline. source links
   are the only external addresses, and open only when followed. the logo and tab
   icon are copied into it from `assets/`, a test keeps them equal, and the icon is

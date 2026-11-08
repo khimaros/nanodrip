@@ -4,9 +4,11 @@ import http.client
 import itertools
 import json
 import pathlib
+import socket
 import struct
 import subprocess
 import sys
+import time
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -17,6 +19,16 @@ LOG_MAGIC = b"NDLG"
 LOG_HEADER = 40
 LOG_RECORD = 9
 OTHER_ADDRESS = bytes.fromhex("c0ffee000002")
+# as many as the server takes at once, so they could hold every connection.
+STALLED_DOWNLOADS = 4
+STALL_SETTLE = 0.5
+# more history than the host's socket buffers swallow, so the writes block.
+STALLED_HISTORY = 20000
+# the server allows this long for a whole request, and each byte comes faster
+# than its per-read timeout.
+REQUEST_LIMIT = 5
+DRIP_GAP = 1
+DRIP_SLACK = 4
 RESTORE_TOOL = pathlib.Path(ROOT) / "tools" / "restore_history.py"
 
 
@@ -174,6 +186,62 @@ def test_a_week_of_readings_is_streamed(tmp_path, signer, history):
     assert rows == sorted(rows, key=lambda row: row["clock"])
     assert len(get(run, "/api/readings?limit=7")) == 7
     run.close()
+
+
+def stalled_download(port):
+    """asks for the whole history and never reads it, like a sleeping phone."""
+    conn = socket.socket()
+    conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    conn.connect(("127.0.0.1", port))
+    conn.sendall(b"GET /api/readings HTTP/1.1\r\nhost: nanodrip\r\n\r\n")
+    return conn
+
+
+def test_stalled_downloads_do_not_lock_out_the_page(tmp_path, signer, history):
+    newest = STALLED_HISTORY * 300
+    first_session(tmp_path, signer, history, clock=newest + 300, age=0)
+    sensor = bonded_sensor(tmp_path, clock=newest + 600, age=0)
+    sensor.history = [(newest - i * 300, 100) for i in range(STALLED_HISTORY)]
+    Run(sensor, tmp_path, last_seen=1, args=args(history)).connect()
+    run = Run(Sensor(CODE), tmp_path, args=args(history))
+    stalled = [stalled_download(run.http_port) for _ in range(STALLED_DOWNLOADS)]
+    time.sleep(STALL_SETTLE)
+    conn = http.client.HTTPConnection("127.0.0.1", run.http_port, timeout=5)
+    conn.request("GET", "/api/status")
+    assert conn.getresponse().status == 200
+    busy = stalled_download(run.http_port)
+    assert busy.makefile("rb").readline().startswith(b"HTTP/1.1 503")
+    for conn in [*stalled, busy]:
+        conn.close()
+    run.close()
+
+
+def test_a_request_sent_byte_by_byte_is_cut_off(tmp_path):
+    run = Run(Sensor(CODE), tmp_path, args=["--http", "127.0.0.1:0"])
+    conn = socket.create_connection(("127.0.0.1", run.http_port))
+    conn.settimeout(DRIP_GAP)
+    start = time.time()
+    closed = False
+    while not closed and time.time() - start < REQUEST_LIMIT + DRIP_SLACK:
+        try:
+            conn.sendall(b"x")
+            closed = conn.recv(64) == b""
+        except TimeoutError:
+            pass
+        except (BrokenPipeError, ConnectionResetError):
+            closed = True
+    conn.close()
+    run.close()
+    assert closed, "a client trickling a request must not hold a connection"
+
+
+def test_page_fetches_only_new_readings(tmp_path):
+    run = Run(Sensor(CODE), tmp_path, args=["--http", "127.0.0.1:0"])
+    conn = http.client.HTTPConnection("127.0.0.1", run.http_port, timeout=5)
+    conn.request("GET", "/")
+    page = conn.getresponse().read().decode("ascii")
+    run.close()
+    assert "/api/readings?limit=" in page
 
 
 def test_up_to_date_history_only_looks_further_back_after_restart(tmp_path, signer, history):

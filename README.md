@@ -99,7 +99,8 @@ is mg/dL per minute.
 | `POST /api/tag/remove` | remove `time` and `name` |
 
 `/api/summary` and `/api/readings` take `sensor=<id>` to show one sensor. POST
-routes need an `x-nanodrip` header, and `time` is in Unix seconds.
+routes need an `x-nanodrip` header, and `time` is in Unix seconds. at most two
+`/api/readings` downloads run at once; another gets a 503 and can try again.
 
 click or tap the chart to tag that moment, or press "+" to choose a date and time,
 which starts at now. tags you have used are suggested, most used first, and typing
@@ -118,6 +119,19 @@ the mean
 counts each reading until the next one, up to 15 minutes, so time with no data is
 left out.
 
+"today" shows the day so far against your range, beside the same time on earlier
+days. a second chart draws today over the middle half of your last full days, and
+says where the day ends if the rest goes like one of them: a typical day, not a
+forecast. with a reading from the last 15 minutes, a straight line through the last
+half hour shows the next 30 minutes, and no further. a day counts as full with 70%
+of its readings.
+
+"trend" scores the 24 hours before each moment in the window, as the glycemia risk
+index (GRI) or time in range, remembered per browser. when the window ends now, it
+looks 12 hours ahead by replaying each of your last 3 days, and shades the middle
+half. GRI uses fixed limits, its zones come from insulin-treated adults with
+diabetes, and it is not defined for pregnancy.
+
 "targets" compares the window with published figures for a chosen group: no
 diabetes, type 1 or 2, older or high risk, and pregnancy. each figure links to a
 summary of its source. "met" and "not met" are used only for published targets;
@@ -133,6 +147,10 @@ it. missing readings are recovered automatically from the sensor, a day at a
 time, going back as far as it will answer. Dexcom documents 24 hours, but a Stelo
 has returned more than twice that.
 
+a paired board that gets no reading for 30 minutes restarts itself, as a reboot
+has found a sensor that scanning had stopped seeing. while the sensor is out of
+range, expect a short restart every 30 minutes; nothing is lost.
+
 to keep a copy, save `/api/readings`. `tools/restore_history.py` turns that file
 into an image for the `log` partition at `0x400000`.
 
@@ -147,6 +165,7 @@ in flash.
 
     make test-e2e    # Python tests against an emulated sensor and broker
     make precommit   # formatting and lints
+    make clean       # remove build outputs and test caches
 
 ## license
 

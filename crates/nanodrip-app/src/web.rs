@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::feed::{Shared, MIN_VALID_UNIX};
 use crate::store::{hex_id, name_text, SensorId};
@@ -14,7 +14,17 @@ use crate::tags::{clean_name, Tag};
 const INDEX: &str = include_str!("index.html");
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+/// the timeouts above bound one read or write, so a client trickling bytes
+/// could hold a connection forever without these.
+const REQUEST_LIMIT: Duration = Duration::from_secs(5);
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(300);
+/// a failing accept, as when sockets run out, returns at once and would spin.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_CONNECTIONS: usize = 4;
+/// a slow client can hold a history download for minutes, so these never take
+/// every connection and the status and page stay reachable.
+const MAX_DOWNLOADS: usize = 2;
+const BUSY: &str = "503 Service Unavailable";
 const PAGE_ROWS: usize = 128;
 const DEFAULT_SUMMARY_HOURS: u32 = 24;
 const MAX_SUMMARY_HOURS: usize = 168;
@@ -374,7 +384,8 @@ fn parse_request(data: &[u8], end: usize) -> Option<Request> {
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let mut data = Vec::new();
     let mut chunk = [0u8; 512];
-    while data.len() < MAX_REQUEST {
+    let deadline = Instant::now() + REQUEST_LIMIT;
+    while data.len() < MAX_REQUEST && Instant::now() < deadline {
         if let Some(end) = head_end(&data) {
             let head = std::str::from_utf8(&data[..end]).ok()?;
             if data.len() >= end + content_length(head) {
@@ -390,13 +401,35 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     None
 }
 
-fn handle(mut stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
+/// one of the `MAX_DOWNLOADS` history downloads, given back when dropped.
+struct Download<'a>(&'a AtomicUsize);
+
+impl<'a> Download<'a> {
+    /// a refused slot is dropped at once, which gives it back.
+    fn take(downloads: &'a AtomicUsize) -> Option<Self> {
+        let taken = downloads.fetch_add(1, Ordering::Relaxed);
+        let slot = Self(downloads);
+        (taken < MAX_DOWNLOADS).then_some(slot)
+    }
+}
+
+impl Drop for Download<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn handle(mut stream: TcpStream, shared: &Shared, downloads: &AtomicUsize) -> std::io::Result<()> {
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let Some(request) = read_request(&mut stream) else {
         return Ok(());
     };
     let response = route(&request, shared);
+    let download = matches!(response.body, Body::Readings(..)).then(|| Download::take(downloads));
+    if let Some(None) = download {
+        return write_body(&mut stream, BUSY, TEXT, "busy, try again\n");
+    }
     let (status, content_type) = (response.status, response.content_type);
     match response.body {
         Body::Text(body) => write_body(&mut stream, status, content_type, &body),
@@ -450,7 +483,11 @@ fn stream_readings(
     let mut instant = shared.store.lock().unwrap().tail_start(limit, filter);
     let mut remaining = limit;
     let mut separator = "[";
+    let deadline = Instant::now() + DOWNLOAD_LIMIT;
     while remaining > 0 {
+        if Instant::now() > deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
         let count = PAGE_ROWS.min(remaining);
         let page = shared.store.lock().unwrap().page(instant, count, filter);
         let Some(last) = page.last() else { break };
@@ -497,16 +534,22 @@ fn stream_tags(stream: &mut TcpStream, shared: &Shared) -> std::io::Result<()> {
 /// up the rest. past the limit, connections are dropped to protect the heap.
 pub fn serve(listener: TcpListener, shared: Arc<Shared>) {
     let active = Arc::new(AtomicUsize::new(0));
-    for stream in listener.incoming().flatten() {
+    let downloads = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else {
+            thread::sleep(ACCEPT_BACKOFF);
+            continue;
+        };
         if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
             continue;
         }
         active.fetch_add(1, Ordering::Relaxed);
         let (worker_active, worker_shared) = (Arc::clone(&active), Arc::clone(&shared));
+        let worker_downloads = Arc::clone(&downloads);
         let spawned = thread::Builder::new()
             .stack_size(CONNECTION_STACK)
             .spawn(move || {
-                let _ = handle(stream, &worker_shared);
+                let _ = handle(stream, &worker_shared, &worker_downloads);
                 worker_active.fetch_sub(1, Ordering::Relaxed);
             });
         if spawned.is_err() {

@@ -144,7 +144,23 @@ select option { color: #0b0b0b; }
 .stats dd { margin: 0; font-size: 1.15rem; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
 .stats small { color: var(--muted); font-size: 12px; }
 details .stats { margin-top: .6rem; }
-#profile-row { display: flex; align-items: center; gap: .5rem; color: var(--muted); margin: .5rem 0 .2rem; white-space: nowrap; }
+.forecast svg { touch-action: auto; margin-top: .6rem; }
+#today-bar { height: 36px; }
+#typical-chart { height: 220px; }
+#soon-chart { height: 170px; }
+#trend-chart { height: 200px; }
+.forecast .lead { color: var(--text); margin: .5rem 0 0; }
+.forecast .note { font-size: 13px; margin: .35rem 0 0; }
+.track { fill: var(--raised); }
+#today-bar .below { fill: var(--low); }
+#today-bar .within { fill: var(--series); }
+#today-bar .above { fill: var(--high); }
+.now { stroke: var(--text); stroke-width: 1.5; }
+.spread { fill: var(--muted); opacity: .16; }
+.middle { fill: none; stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.projection { fill: none; stroke: var(--series); stroke-width: 2; stroke-dasharray: 5 4; }
+.zone { fill: var(--muted); font-size: 11px; }
+#profile-row, #score-row { display: flex; align-items: center; gap: .5rem; color: var(--muted); margin: .5rem 0 .2rem; white-space: nowrap; }
 #goals { margin-top: 0; }
 #goals th:last-child, #goals td:last-child { text-align: right; padding-right: 0; }
 .missed { font-weight: 600; }
@@ -207,6 +223,22 @@ details .stats { margin-top: .6rem; }
   <div><dt>low episodes</dt><dd id="lows">--</dd><small id="lows-note"></small></div>
   <div><dt>high episodes</dt><dd id="highs">--</dd><small id="highs-note"></small></div>
 </dl>
+<details id="today" class="forecast" open>
+  <summary>today</summary>
+  <p id="today-text" class="lead"></p>
+  <svg id="today-bar" aria-hidden="true"></svg>
+  <p id="today-note" class="note"></p>
+  <svg id="typical-chart" role="img" aria-label="today against your typical day"></svg>
+  <p id="typical-note" class="note"></p>
+  <svg id="soon-chart" role="img" aria-label="the next 30 minutes"></svg>
+  <p id="soon-note" class="note"></p>
+</details>
+<details id="trend" class="forecast" open>
+  <summary>trend</summary>
+  <label id="score-row">score <select id="score"></select></label>
+  <svg id="trend-chart" role="img" aria-label="score of the 24 hours before each moment"></svg>
+  <p id="trend-note" class="note"></p>
+</details>
 <details id="targets">
   <summary>targets</summary>
   <label id="profile-row">targets for <select id="profile"></select></label>
@@ -324,6 +356,44 @@ const SOURCES = {
     "a CV of 36% separates stable from unstable glucose: lows rose significantly above it, especially with insulin."],
   bergenstal: ["Bergenstal 2018", "https://pmc.ncbi.nlm.nih.gov/articles/PMC6196826/",
     "GMI estimates A1C from mean CGM glucose: 3.31 + 0.02392 x mean, best from 10 to 14 days of data."],
+  klonoff: ["Klonoff 2022", "https://doi.org/10.1177/19322968221085273",
+    "330 clinicians ranked 14 day CGM tracings of 225 insulin-treated adults; GRI matched their ranking (r = 0.95). zones are fifths of those tracings."],
+}
+const DAY_SECONDS = 86400
+const HOUR_SECONDS = 3600
+const HALF_HOUR = 1800
+const FRESH_SECONDS = 900
+const FIT_SECONDS = 1800
+const SOON_SECONDS = 1800
+const SOON_BEFORE = 3 * HOUR_SECONDS
+/// the cone around the next 30 minutes is for illustration, not a measured error.
+const SOON_SPREAD = 15
+const MIN_FIT_POINTS = 4
+/// a day counts when it holds this share of its readings, as the consensus asks of 14 days.
+const FULL_SHARE = 0.7
+const PAST_DAYS = 14
+const MIN_TYPICAL_DAYS = 2
+/// recent days only, since an improving week makes older days a poor guide.
+const PROJECT_DAYS = 3
+/// past this, the window is mostly a replayed day and says little about today.
+const PROJECT_SECONDS = 12 * HOUR_SECONDS
+const LONG_WINDOW = 7 * DAY_SECONDS
+const LONG_STEP = 2 * HOUR_SECONDS
+const SPREAD_QUANTILES = [0.25, 0.5, 0.75]
+const TODAY_HOURS = [0, 6, 12, 18]
+const TYPICAL_HOURS = [3, 9, 15, 21]
+const DEFAULT_SCORE = "gri"
+/// the glycemia risk index (Klonoff 2022): very low time counts most, high time least.
+function gri(values) {
+  const share = test => values.filter(test).length / values.length * 100
+  return Math.min(100, 3 * share(g => g < 54) + 2.4 * share(g => g >= 54 && g < 70) +
+    1.6 * share(g => g > 250) + 0.8 * share(g => g > 180 && g <= 250))
+}
+const SCORES = {
+  gri: {label: "glycemia risk index", better: "lower is better", unit: "", of: gri,
+    grid: [0, 20, 40, 60, 80, 100], zones: [[10, "A"], [30, "B"], [50, "C"], [70, "D"], [90, "E"]]},
+  tir: {label: "time in range", better: "higher is better", unit: "%", grid: [0, 25, 50, 70, 100], zones: [],
+    of: values => values.filter(g => g >= target[0] && g <= target[1]).length / values.length * 100},
 }
 const typicalBetween = (lo, hi) => value => value >= lo && value <= hi ? "typical" : "outside typical"
 const againstMedian = median => value => value > median ? "above median" : value < median ? "below median" : "at median"
@@ -392,16 +462,24 @@ let shownSource = null
 let selection = null
 let tags = []
 let tagRevision = null
+let refreshing = false
+let refreshAgain = false
 let tagBox = null
 let profile = PROFILES[localStorage.getItem("profile")] ? localStorage.getItem("profile") : DEFAULT_PROFILE
+let score = SCORES[localStorage.getItem("score")] ? localStorage.getItem("score") : DEFAULT_SCORE
 
-$("profile").append(...Object.entries(PROFILES).map(([key, entry]) => new Option(entry.label, key)))
-$("profile").value = profile
-$("profile").onchange = event => {
-  profile = event.target.value
-  localStorage.setItem("profile", profile)
-  renderChart()
+/// a select whose choice is kept per browser and redraws the page.
+function remembered(id, options, chosen, keep) {
+  $(id).append(...Object.entries(options).map(([key, entry]) => new Option(entry.label, key)))
+  $(id).value = chosen
+  $(id).onchange = event => {
+    keep(event.target.value)
+    localStorage.setItem(id, event.target.value)
+    renderChart()
+  }
 }
+remembered("profile", PROFILES, profile, value => { profile = value })
+remembered("score", SCORES, score, value => { score = value })
 
 const stateName = s => STATES[s] || `state ${s}`
 const clockTime = t => new Date(t * 1000).toLocaleString([], {
@@ -648,14 +726,23 @@ function chartWindow() {
   return {start: selection ? selection.start : rangeStart(end), end}
 }
 
-/// the point closest to a time, in points sorted by time.
-function nearestPoint(points, time) {
+/// where the first point at or after a time is, in points sorted by time.
+function lowerBound(points, time) {
   let lo = 0, hi = points.length
   while (lo < hi) {
     const middle = (lo + hi) >> 1
     if (points[middle].time < time) lo = middle + 1
     else hi = middle
   }
+  return lo
+}
+
+/// points from one time up to, not including, another.
+const between = (points, from, to) => points.slice(lowerBound(points, from), lowerBound(points, to))
+
+/// the point closest to a time, in points sorted by time.
+function nearestPoint(points, time) {
+  const lo = lowerBound(points, time)
   const before = points[lo - 1], after = points[lo]
   if (!before || !after) return before || after
   return time - before.time < after.time - time ? before : after
@@ -910,6 +997,14 @@ function clearStats() {
   $("goal-rows").replaceChildren()
 }
 
+/// each reading counts until the next one, up to a limit, so gaps are left out.
+function weightedMean(points) {
+  const held = points.map((p, at) =>
+    Math.min(MAX_HOLD_SECONDS, (points[at + 1]?.time ?? p.time + READING_SECONDS) - p.time))
+  const weighted = points.reduce((sum, p, at) => sum + p.glucose * held[at], 0)
+  return Math.round(weighted / held.reduce((a, b) => a + b, 0))
+}
+
 function renderStats(points, start, end) {
   const values = points.map(p => p.glucose)
   const show = (id, value, note) => {
@@ -931,10 +1026,7 @@ function renderStats(points, start, end) {
     $(`bar-${id}`).style.flexGrow = count
     $(`${id}-label`).textContent = label
   }
-  const held = points.map((p, at) =>
-    Math.min(MAX_HOLD_SECONDS, (points[at + 1]?.time ?? p.time + READING_SECONDS) - p.time))
-  const weighted = points.reduce((sum, p, at) => sum + p.glucose * held[at], 0)
-  $("mean").textContent = `${Math.round(weighted / held.reduce((a, b) => a + b, 0))} mg/dL`
+  $("mean").textContent = `${weightedMean(points)} mg/dL`
   band("below", `below ${target[0]}`, v => v < target[0])
   band("within", `${target[0]} to ${target[1]}`, v => v >= target[0] && v <= target[1])
   band("above", `above ${target[1]}`, v => v > target[1])
@@ -950,6 +1042,253 @@ function renderStats(points, start, end) {
     Math.min(100, points.length / expected * 100))
 }
 
+/// a line through points, broken where readings are missing.
+function pathOf(points, x, y) {
+  return points.map((p, i) => `${i === 0 || p.time - points[i - 1].time > STALE_SECONDS ? "M" : "L"}` +
+    `${x(p.time).toFixed(1)} ${y(p.glucose).toFixed(1)}`).join("")
+}
+
+/// a value range holding the target and every value, with room around it.
+const padded = values => [Math.max(0, Math.min(target[0], ...values) - CHART_PADDING),
+  Math.max(target[1], ...values) + CHART_PADDING]
+/// local midnight of a day, or of a day before or after it.
+function midnightOf(time, shift = 0) {
+  const day = new Date(time * 1000)
+  day.setHours(0, 0, 0, 0)
+  day.setDate(day.getDate() + shift)
+  return day.getTime() / 1000
+}
+const hourText = t => new Date(t * 1000).toLocaleTimeString([], {hour: "numeric"})
+const minuteText = t => new Date(t * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})
+const inRange = g => g >= target[0] && g <= target[1]
+const shareOf = (points, test) => points.filter(p => test(p.glucose)).length / points.length * 100
+const fullEnough = (count, seconds) => count >= FULL_SHARE * seconds / READING_SECONDS
+const spanOf = values => `${Math.round(Math.min(...values))} to ${Math.round(Math.max(...values))}`
+
+function quantile(values, share) {
+  const sorted = [...values].sort((a, b) => a - b)
+  return sorted[Math.min(sorted.length - 1, Math.floor(share * sorted.length))]
+}
+
+/// the middle half of some values and their middle, at a time.
+function spreadAt(time, values) {
+  const [low, middle, high] = SPREAD_QUANTILES.map(share => quantile(values, share))
+  return {time, low, middle, high}
+}
+
+function hide(id, note, text) {
+  $(id).style.display = "none"
+  $(note).textContent = text
+}
+
+/// clears a chart and draws its grid, returning its scales.
+function frame(id, start, end, lo, hi, grid, hours) {
+  const svg = $(id)
+  svg.replaceChildren()
+  svg.style.display = ""
+  const width = svg.clientWidth, height = svg.clientHeight
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`)
+  const x = t => MARGIN.left + (t - start) / (end - start) * (width - MARGIN.left - MARGIN.right)
+  const y = v => height - MARGIN.bottom -
+    (Math.min(hi, Math.max(lo, v)) - lo) / (hi - lo) * (height - MARGIN.top - MARGIN.bottom)
+  for (const v of grid) {
+    svg.append(element("line", {class: "grid", x1: MARGIN.left, x2: width - MARGIN.right, y1: y(v), y2: y(v)}))
+    svg.append(element("text", {class: "axis", x: MARGIN.left - 6, y: y(v) + 4, "text-anchor": "end"}, v))
+  }
+  for (const t of hours) {
+    svg.append(element("text", {class: "axis", x: x(t), y: height - 6, "text-anchor": "middle"}, hourText(t)))
+  }
+  const now = t => svg.append(element("line", {class: "now", x1: x(t), x2: x(t), y1: MARGIN.top, y2: height - MARGIN.bottom}))
+  return {svg, x, y, now}
+}
+
+/// a shaded middle half with a dashed middle line.
+function drawSpread(svg, rows, x, y) {
+  if (!rows.length) return
+  const edge = rows.map(r => `${x(r.time)},${y(r.high)}`).concat([...rows].reverse().map(r => `${x(r.time)},${y(r.low)}`))
+  svg.append(element("polygon", {class: "spread", points: edge.join(" ")}))
+  svg.append(element("polyline", {class: "middle", points: rows.map(r => `${x(r.time)},${y(r.middle)}`).join(" ")}))
+}
+
+/// earlier days that hold most of their readings.
+function pastDays(points, midnight) {
+  const days = []
+  for (let back = 1; back <= PAST_DAYS; back++) {
+    const start = midnightOf(midnight, -back), end = midnightOf(midnight, 1 - back)
+    const day = between(points, start, end)
+    if (fullEnough(day.length, end - start)) days.push({start, end, day})
+  }
+  return days
+}
+
+/// the whole day as a strip, coloured by zone where there are readings.
+function renderTodayBar(today, midnight, now) {
+  const svg = $("today-bar"), width = svg.clientWidth, end = midnightOf(midnight, 1)
+  svg.replaceChildren()
+  svg.style.display = ""
+  svg.setAttribute("viewBox", `0 0 ${width} ${svg.clientHeight}`)
+  const x = t => (t - midnight) / (end - midnight) * width
+  svg.append(element("rect", {class: "track", x: 0, y: 2, width, height: 14, rx: 4}))
+  for (const p of today) {
+    const zone = p.glucose < target[0] ? "below" : p.glucose > target[1] ? "above" : "within"
+    svg.append(element("rect", {class: zone, x: x(p.time), y: 2, height: 14,
+      width: Math.max(1, x(p.time + READING_SECONDS) - x(p.time))}))
+  }
+  svg.append(element("line", {class: "now", x1: x(now), x2: x(now), y1: 0, y2: 18}))
+  for (const hour of TODAY_HOURS) {
+    const t = midnight + hour * HOUR_SECONDS
+    svg.append(element("text", {class: "axis", x: x(t) + 2, y: 32}, hourText(t)))
+  }
+}
+
+function renderToday(points, now) {
+  const midnight = midnightOf(now), today = between(points, midnight, now + 1), elapsed = now - midnight
+  if (!today.length) {
+    $("today-text").textContent = "no readings yet today"
+    $("today-note").textContent = ""
+    $("today-bar").style.display = "none"
+    return hide("typical-chart", "typical-note", "")
+  }
+  $("today-text").textContent = `${percent(shareOf(today, inRange))} in range (${target[0]} to ${target[1]} mg/dL), ` +
+    `${percent(shareOf(today, g => g < target[0]))} below, ${percent(shareOf(today, g => g > target[1]))} above, ` +
+    `mean ${weightedMean(today)} mg/dL, over ${duration(elapsed)} of the day`
+  renderTodayBar(today, midnight, now)
+  const days = pastDays(points, midnight)
+  const byNow = days.map(d => between(d.day, d.start, d.start + elapsed)).filter(day => day.length)
+  $("today-note").textContent = byNow.length
+    ? `by this time on your last ${byNow.length} full days: ${spanOf(byNow.map(day => shareOf(day, inRange)))}% in range.`
+    : "no full earlier day to compare with yet."
+  renderTypical(today, days, midnight, now)
+}
+
+/// today over the middle half of earlier days, and where the day ends if it goes like one of them.
+function renderTypical(today, days, midnight, now) {
+  if (days.length < MIN_TYPICAL_DAYS) {
+    return hide("typical-chart", "typical-note", `a typical day needs ${MIN_TYPICAL_DAYS} full earlier days; there are ${days.length}.`)
+  }
+  const elapsed = now - midnight, rows = []
+  for (let at = 0; at < DAY_SECONDS; at += HALF_HOUR) {
+    const values = days.flatMap(d => between(d.day, d.start + at, d.start + at + HALF_HOUR).map(p => p.glucose))
+    if (values.length) rows.push(spreadAt(midnight + at + HALF_HOUR / 2, values))
+  }
+  const [lo, hi] = padded(today.map(p => p.glucose).concat(rows.map(r => r.high), rows.map(r => r.low)))
+  const chart = frame("typical-chart", midnight, midnightOf(midnight, 1), lo, hi, ticks(lo, hi, 5),
+    TYPICAL_HOURS.map(hour => midnight + hour * HOUR_SECONDS))
+  drawSpread(chart.svg, rows, chart.x, chart.y)
+  chart.svg.append(element("path", {class: "line", d: pathOf(today, chart.x, chart.y)}))
+  chart.now(now)
+  const outcomes = days.map(d => today.concat(between(d.day, d.start + elapsed, d.end)
+    .map(p => ({...p, time: p.time - d.start + midnight}))))
+  $("typical-note").textContent = `shaded: the middle half of your last ${days.length} full days at each half hour; ` +
+    `dashed: their middle. if the rest of today goes like one of them: ${spanOf(outcomes.map(o => shareOf(o, inRange)))}% ` +
+    `in range, mean ${spanOf(outcomes.map(weightedMean))} mg/dL. a typical day, not a forecast: meals and activity decide the rest.`
+}
+
+/// a straight line through the last half hour, when there are enough fresh readings.
+function soonFit(points, now) {
+  const newest = points[points.length - 1]
+  if (now - newest.time > FRESH_SECONDS) return {problem: `the next 30 minutes needs a reading from the last 15; the newest is ${duration(now - newest.time)} old.`}
+  const recent = between(points, newest.time - FIT_SECONDS, newest.time + 1)
+  if (recent.length < MIN_FIT_POINTS) return {problem: "the next 30 minutes needs more readings from the last half hour."}
+  const meanTime = recent.reduce((s, p) => s + p.time, 0) / recent.length
+  const meanValue = recent.reduce((s, p) => s + p.glucose, 0) / recent.length
+  const slope = recent.reduce((s, p) => s + (p.time - meanTime) * (p.glucose - meanValue), 0) /
+    recent.reduce((s, p) => s + (p.time - meanTime) ** 2, 0)
+  return {newest, slope, at: t => meanValue + slope * (t - meanTime)}
+}
+
+function renderSoon(points, now) {
+  const fit = soonFit(points, now)
+  if (fit.problem) return hide("soon-chart", "soon-note", fit.problem)
+  const {newest, slope, at} = fit
+  const start = newest.time - SOON_BEFORE, end = newest.time + 2 * SOON_SECONDS, ahead = newest.time + SOON_SECONDS
+  const shown = between(points, start, end)
+  const [lo, hi] = padded(shown.map(p => p.glucose).concat(at(ahead) + SOON_SPREAD, at(ahead) - SOON_SPREAD))
+  const hours = []
+  for (let t = Math.ceil(start / HOUR_SECONDS) * HOUR_SECONDS; t <= end; t += HOUR_SECONDS) hours.push(t)
+  const {svg, x, y} = frame("soon-chart", start, end, lo, hi, ticks(lo, hi, 4), hours)
+  svg.append(element("path", {class: "line", d: pathOf(shown, x, y)}))
+  svg.append(element("polygon", {class: "spread", points: `${x(newest.time)},${y(at(newest.time))} ` +
+    `${x(ahead)},${y(at(ahead) + SOON_SPREAD)} ${x(ahead)},${y(at(ahead) - SOON_SPREAD)}`}))
+  svg.append(element("line", {class: "projection", x1: x(newest.time), y1: y(at(newest.time)), x2: x(ahead), y2: y(at(ahead))}))
+  const perMinute = Math.round(slope * 600) / 10 || 0
+  $("soon-note").textContent = `${perMinute > 0 ? "+" : ""}${perMinute.toFixed(1)} mg/dL per minute over the last 30 minutes: ` +
+    `about ${Math.round(at(ahead))} mg/dL by ${minuteText(ahead)} if nothing changes. the cone is +/- ${SOON_SPREAD} mg/dL, ` +
+    "for illustration. it stops at 30 minutes on purpose."
+}
+
+/// the score of the 24 hours before each step that has a full day behind it.
+function scoreSamples(points, start, end, step, active) {
+  const samples = []
+  for (let t = Math.ceil(start / step) * step; t <= end; t += step) {
+    const window = between(points, t - DAY_SECONDS, t + 1)
+    if (fullEnough(window.length, DAY_SECONDS)) samples.push({time: t, value: active.of(window.map(p => p.glucose))})
+  }
+  return samples
+}
+
+/// the score ahead, with each recent day's readings replayed after the newest one.
+function projectScores(points, newest, step, active) {
+  const rows = []
+  let used = 0
+  for (let t = newest + step; t <= newest + PROJECT_SECONDS; t += step) {
+    const actual = between(points, t - DAY_SECONDS, newest + 1).map(p => p.glucose)
+    const values = []
+    for (let back = 1; back <= PROJECT_DAYS; back++) {
+      const replayed = between(points, newest - back * DAY_SECONDS + 1, t - back * DAY_SECONDS + 1)
+      if (fullEnough(replayed.length, t - newest)) values.push(active.of(actual.concat(replayed.map(p => p.glucose))))
+    }
+    if (values.length) {
+      used = Math.max(used, values.length)
+      rows.push(spreadAt(t, values))
+    }
+  }
+  return {rows, used}
+}
+
+function renderTrend(points, now) {
+  const active = SCORES[score], newest = points[points.length - 1].time, {start, end} = chartWindow()
+  const step = end - start > LONG_WINDOW ? LONG_STEP : HALF_HOUR
+  const samples = scoreSamples(points, start, Math.min(end, newest), step, active)
+  if (!samples.length) return hide("trend-chart", "trend-note", "the score needs a full day of readings before the window.")
+  const projecting = end >= now - FRESH_SECONDS
+  const {rows, used} = projecting ? projectScores(points, newest, step, active) : {rows: [], used: 0}
+  const last = rows.length ? rows[rows.length - 1].time : end
+  const {svg, x, y, now: mark} = frame("trend-chart", start, last, 0, 100, active.grid, [])
+  for (let t = midnightOf(start, 1); t < last; t = midnightOf(t, 1)) {
+    svg.append(element("text", {class: "axis", x: x(t), y: svg.clientHeight - 6, "text-anchor": "middle"},
+      new Date(t * 1000).toLocaleDateString([], {month: "numeric", day: "numeric"})))
+  }
+  for (const [v, letter] of active.zones) {
+    svg.append(element("text", {class: "zone", x: svg.clientWidth - MARGIN.right - 4, y: y(v) + 4, "text-anchor": "end"}, letter))
+  }
+  drawSpread(svg, rows, x, y)
+  svg.append(element("path", {class: "line", d: samples.map((s, i) =>
+    `${i === 0 || s.time - samples[i - 1].time > step ? "M" : "L"}${x(s.time).toFixed(1)} ${y(s.value).toFixed(1)}`).join("")}))
+  if (rows.length) mark(newest)
+  const unit = active.unit, final = rows[rows.length - 1]
+  const ahead = final ? ` replaying each of your last ${used} days for the next 12 hours gives ${Math.round(final.middle)}${unit} ` +
+    `by ${minuteText(final.time)}, with the middle half of those from ${spanOf([final.low, final.high])}${unit} (shaded).`
+    : projecting ? " not enough recent days to look ahead." : " the window ends in the past, so nothing is projected."
+  const detail = score === "gri"
+    ? " GRI weighs very low time 3x, low 2.4x, very high 1.6x and high 0.8x, with fixed limits of 54, 70, 180 and 250 mg/dL. " +
+      "its zones, A (best) to E, come from insulin-treated adults with diabetes, and it is not defined for pregnancy"
+    : ` uses ${target[0]} to ${target[1]} mg/dL, the range of the chosen targets.`
+  $("trend-note").textContent = `each point scores the 24 hours before it. ${active.label}: ` +
+    `${Math.round(samples[samples.length - 1].value)}${unit} now, ${active.better}.${ahead}${detail}`
+  if (score === "gri") $("trend-note").append(" (", sourceLink(SOURCES.klonoff, SOURCES.klonoff[0]), ").")
+}
+
+/// how today is going and where the daily score is heading, from all readings held.
+function renderForecast() {
+  const points = readings.filter(r => r.time !== null && r.glucose !== null).sort((a, b) => a.time - b.time)
+  if (!points.length) return
+  const now = Date.now() / 1000
+  renderToday(points, now)
+  renderSoon(points, now)
+  renderTrend(points, now)
+}
+
 function renderChart() {
   const active = PROFILES[profile]
   target = active.low ? [active.low, active.high] : deviceTarget
@@ -963,8 +1302,7 @@ function renderChart() {
   const shownTags = tags.filter(tag => tag.time >= start && tag.time <= end)
   const values = points.map(p => p.glucose)
   renderStats(points, start, end)
-  const lo = Math.max(0, Math.min(target[0], ...values) - CHART_PADDING)
-  const hi = Math.max(target[1], ...values) + CHART_PADDING
+  const [lo, hi] = padded(values)
   const x = t => MARGIN.left + (t - start) / (end - start) * (width - MARGIN.left - MARGIN.right)
   const y = v => height - MARGIN.bottom - (v - lo) / (hi - lo) * (height - MARGIN.top - MARGIN.bottom)
   const bandTop = Math.min(y(target[1]), y(lo)), bandBottom = Math.min(y(target[0]), y(lo))
@@ -983,11 +1321,7 @@ function renderChart() {
         : end - start > 86400 ? new Date(t * 1000).toLocaleString([], {month: "numeric", day: "numeric", hour: "numeric"})
         : new Date(t * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"})))
   }
-  let path = ""
-  points.forEach((p, i) => {
-    const gap = i === 0 || p.time - points[i - 1].time > STALE_SECONDS
-    path += `${gap ? "M" : "L"}${x(p.time).toFixed(1)} ${y(p.glucose).toFixed(1)}`
-  })
+  const path = pathOf(points, x, y)
   const zones = {above: [0, y(target[1])], within: [y(target[1]), y(target[0])], below: [y(target[0]), height]}
   const defs = element("defs")
   svg.append(defs)
@@ -1063,6 +1397,7 @@ function renderChart() {
     $("tip").style.display = "none"
   }
   placeTagBox(x, height)
+  renderForecast()
 }
 
 function readingRow(r) {
@@ -1119,14 +1454,48 @@ function renderRanges() {
 
 $("clear-selection").onclick = () => { selection = null; renderRanges(); renderChart() }
 
+const fetchJson = path => fetch(path).then(r => {
+  if (!r.ok) throw new Error(`${path}: ${r.status}`)
+  return r.json()
+})
+const readingKey = r => `${r.sensor}:${r.clock}`
+
+/// usually only new readings arrived, so the newest few are fetched along with
+/// the last one held. if that one is not first, a backfill landed among older
+/// readings or more arrived meanwhile, and the whole history is fetched.
+async function fetchReadings(count) {
+  const added = count - readings.length
+  if (readings.length && added > 0) {
+    const newest = await fetchJson(`/api/readings?limit=${added + 1}`)
+    const last = readings[readings.length - 1]
+    if (newest.length === added + 1 && readingKey(newest[0]) === readingKey(last))
+      return readings.concat(newest.slice(1))
+  }
+  return fetchJson("/api/readings")
+}
+
 /// history rarely changes, so it is held here and only fetched again when the
-/// device's count moves. requests go one at a time to go easy on the device.
+/// device's count moves. requests go one at a time to go easy on the device,
+/// and a refresh asked for while one runs follows it rather than overlapping.
 async function refresh() {
+  if (refreshing) {
+    refreshAgain = true
+    return
+  }
+  refreshing = true
+  do {
+    refreshAgain = false
+    await update()
+  } while (refreshAgain)
+  refreshing = false
+}
+
+async function update() {
   try {
-    const status = await fetch("/api/status").then(r => r.json())
-    if (status.count !== readings.length) readings = await fetch("/api/readings").then(r => r.json())
+    const status = await fetchJson("/api/status")
+    if (status.count !== readings.length) readings = await fetchReadings(status.count)
     if (status.tag_revision !== tagRevision) {
-      tags = await fetch("/api/tags").then(r => r.json())
+      tags = await fetchJson("/api/tags")
       tagRevision = status.tag_revision
     }
     renderTarget(status)

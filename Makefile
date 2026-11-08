@@ -47,3 +47,9 @@ precommit:
 	cargo clippy --all-targets -- -D warnings
 	uv run --with ruff ruff check tests tools
 .PHONY: precommit
+
+# keeps firmware/.embuild, the esp-idf checkout, which takes long to fetch again.
+clean:
+	rm -rf target firmware/target .pytest_cache .ruff_cache
+	find tests tools -name __pycache__ -type d -prune -exec rm -rf {} +
+.PHONY: clean

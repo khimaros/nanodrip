@@ -263,6 +263,20 @@ def test_page_offers_tag_rows_and_an_add_button(tmp_path):
     assert '["-15m", 900]' in page
 
 
+def test_page_tracks_today_and_a_daily_score(tmp_path):
+    run = start(tmp_path)
+    conn = http.client.HTTPConnection("127.0.0.1", run.http_port, timeout=5)
+    conn.request("GET", "/")
+    page = conn.getresponse().read().decode("ascii")
+    run.close()
+    stats = page.index('<dl class="stats">')
+    assert stats < page.index('<details id="today"') < page.index('<details id="trend"') < page.index(
+        '<details id="targets"')
+    for used in ('id="today-bar"', 'id="typical-chart"', 'id="soon-chart"', 'id="trend-chart"',
+                 'id="score"', "glycemia risk index", "10.1177/19322968221085273"):
+        assert used in page
+
+
 def test_page_uses_tags_and_scroll_controls(tmp_path):
     run = start(tmp_path)
     conn = http.client.HTTPConnection("127.0.0.1", run.http_port, timeout=5)

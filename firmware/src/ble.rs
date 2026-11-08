@@ -48,32 +48,49 @@ const UNPAIRED_WAIT: Duration = Duration::from_secs(5);
 
 /// a session and a full walk back take a few minutes at most.
 const WATCHDOG_LIMIT_SECONDS: u32 = 600;
+/// the sensor sends every 5 minutes. scans have gone on missing it for most of
+/// an hour while a reboot found it within seconds.
+const READING_LIMIT_SECONDS: u32 = 1800;
 const WATCHDOG_POLL: Duration = Duration::from_secs(30);
 const WATCHDOG_STACK: usize = 3072;
 
 type Event = (Channel, Vec<u8>);
 
 static LAST_CYCLE_SECONDS: AtomicU32 = AtomicU32::new(0);
+static LAST_READING_SECONDS: AtomicU32 = AtomicU32::new(0);
 
 fn uptime_seconds() -> u32 {
     (unsafe { esp_timer_get_time() } / 1_000_000) as u32
 }
 
-fn mark_alive() {
-    LAST_CYCLE_SECONDS.store(uptime_seconds(), Ordering::Relaxed);
+fn mark(moment: &AtomicU32) {
+    moment.store(uptime_seconds(), Ordering::Relaxed);
+}
+
+/// saturates, as the loop may mark a moment after the watchdog read the time.
+fn seconds_since(moment: &AtomicU32) -> u32 {
+    uptime_seconds().saturating_sub(moment.load(Ordering::Relaxed))
 }
 
 /// restarts the board if the radio loop stops, since some BLE calls can wait
-/// forever. readings are saved after each session, and the sensor refills the rest.
+/// forever, or if it runs without readings, as scans can stop seeing a sensor
+/// that is there. readings are saved after each session, and the sensor
+/// refills the rest. a sensor that is truly away costs a reboot per limit.
 pub fn start_watchdog() -> Result<()> {
-    mark_alive();
+    mark(&LAST_CYCLE_SECONDS);
+    mark(&LAST_READING_SECONDS);
     std::thread::Builder::new()
         .stack_size(WATCHDOG_STACK)
         .spawn(|| loop {
             sleep(WATCHDOG_POLL);
-            let silent = uptime_seconds() - LAST_CYCLE_SECONDS.load(Ordering::Relaxed);
+            let silent = seconds_since(&LAST_CYCLE_SECONDS);
             if silent > WATCHDOG_LIMIT_SECONDS {
                 log::error!("radio loop silent for {silent} s, restarting");
+                unsafe { esp_restart() };
+            }
+            let unread = seconds_since(&LAST_READING_SECONDS);
+            if unread > READING_LIMIT_SECONDS {
+                log::error!("no reading for {unread} s, restarting");
                 unsafe { esp_restart() };
             }
         })?;
@@ -228,8 +245,12 @@ impl Radio {
     async fn find_sensor(&mut self) -> Result<Option<(esp32_nimble::BLEAddress, SensorName)>> {
         let known = self.persist.address();
         let mut scan = BLEScan::new();
+        // nothing promises the controller clears its duplicate list between
+        // scans, and a sensor left on it is never reported. one sensor is all
+        // this looks for, so the extra reports cost little.
         let found = scan
             .active_scan(true)
+            .filter_duplicates(false)
             .interval(SCAN_INTERVAL_MS)
             .window(SCAN_WINDOW_MS)
             .start(self.ble, SCAN_MS, |device, data| {
@@ -278,6 +299,7 @@ impl Radio {
             }
             Action::ClearKey => self.persist.clear_key()?,
             Action::Reading(reading) => {
+                mark(&LAST_READING_SECONDS);
                 let entry = self.feed.record_reading(&reading, unix_now());
                 log::info!("reading {}", entry.to_json());
             }
@@ -357,6 +379,8 @@ impl Radio {
     async fn cycle(&mut self) -> Result<Duration> {
         let settings = self.sync_settings()?;
         let Some(mut config) = settings.config() else {
+            // nothing to read yet, so pairing does not start out overdue
+            mark(&LAST_READING_SECONDS);
             self.feed.set_error(Some("unpaired"));
             return Ok(UNPAIRED_WAIT);
         };
@@ -401,7 +425,7 @@ impl Radio {
             self.feed.flush();
             self.network.ensure();
             self.report_memory();
-            mark_alive();
+            mark(&LAST_CYCLE_SECONDS);
             sleep(wait);
         }
     }
