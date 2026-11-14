@@ -17,6 +17,7 @@
   --low: #b7791f;
   --high: #c2412d;
   --raised: #ecebe7;
+  --alert: #c2412d14;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -30,6 +31,7 @@
     --low: #c0851f;
     --high: #e0654f;
     --raised: #2c2c2a;
+    --alert: #e0654f24;
   }
 }
 * { box-sizing: border-box; }
@@ -48,10 +50,45 @@ h1 { display: flex; align-items: center; gap: .4rem; margin: 0; font-size: 1rem;
 }
 #add-tag:hover { border-color: var(--text); }
 #value { font-size: 4rem; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; }
+#value.muted { color: var(--muted); }
 #unit, #detail { color: var(--muted); }
 #detail { margin-top: .35rem; }
 #stale { font-weight: 600; color: var(--text); }
+#soon { margin-top: .15rem; color: var(--muted); }
+#nudge { margin: .5rem 0 0; padding: .35rem .6rem; max-width: 34rem; color: var(--text);
+  border-left: 3px solid var(--high); background: var(--raised); border-radius: 0 6px 6px 0; }
+#nudge[hidden] { display: none; }
+#expired-banner {
+  display: flex; justify-content: space-between; align-items: center; gap: .75rem 1rem; flex-wrap: wrap;
+  margin: 0 0 1.25rem; padding: .65rem .85rem;
+  border-left: 4px solid var(--high); background: var(--alert); border-radius: 0 6px 6px 0;
+}
+#expired-banner[hidden] { display: none; }
+#expired-banner strong { display: block; color: var(--high); }
+#expired-banner p { margin: .15rem 0 0; font-size: 14px; }
+#expired-banner button {
+  background: var(--high); color: var(--surface); border-color: var(--high);
+  font-weight: 600; padding: .4rem .85rem; white-space: nowrap;
+}
+#expired-banner.waiting { border-left-color: var(--muted); background: var(--raised); }
+#expired-banner.waiting strong { color: var(--text); }
+#expired-banner.waiting button { background: none; color: var(--text); border-color: var(--muted); }
 nav { display: flex; gap: .4rem; }
+#people { flex-wrap: wrap; margin-top: .9rem; }
+#people[hidden] { display: none; }
+#people button { display: flex; align-items: baseline; gap: .45rem; padding: .3rem .75rem; }
+#people b { font-weight: 600; font-variant-numeric: tabular-nums; }
+#people button[aria-pressed="true"] b { color: var(--text); }
+#people button.expired { border-color: var(--high); background: var(--alert); color: var(--text); }
+#people button.expired b { color: var(--high); }
+.person { border-top: 1px solid var(--grid); padding-top: .6rem; margin-top: .8rem; color: var(--text); }
+.person h3 { display: flex; justify-content: space-between; align-items: center; margin: 0; font-size: 1rem; font-weight: 600; }
+.person ul { list-style: none; margin: .4rem 0; padding: 0; }
+.person li { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .25rem 0; }
+.person small { color: var(--muted); }
+.person small.expired-note { color: var(--high); font-weight: 600; }
+form.inline { display: flex; gap: .4rem; align-items: end; }
+form.inline label { flex: 1; }
 button {
   font: inherit; color: var(--muted); background: none; cursor: pointer;
   border: 1px solid var(--grid); border-radius: 6px; padding: .2rem .65rem;
@@ -159,6 +196,8 @@ details .stats { margin-top: .6rem; }
 .spread { fill: var(--muted); opacity: .16; }
 .middle { fill: none; stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 5 4; }
 .projection { fill: none; stroke: var(--series); stroke-width: 2; stroke-dasharray: 5 4; }
+.turn { stroke: var(--text); stroke-width: 2; stroke-linecap: round; }
+.turn-dot { fill: var(--surface); stroke: var(--text); stroke-width: 2; }
 .zone { fill: var(--muted); font-size: 11px; }
 #profile-row, #score-row { display: flex; align-items: center; gap: .5rem; color: var(--muted); margin: .5rem 0 .2rem; white-space: nowrap; }
 #goals { margin-top: 0; }
@@ -172,6 +211,18 @@ details .stats { margin-top: .6rem; }
 }
 #source[hidden] { display: none; }
 .actions { display: flex; gap: .4rem; }
+dialog {
+  max-width: 24rem; width: calc(100% - 2rem); padding: 0;
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--muted); border-radius: 8px;
+}
+dialog::backdrop { background: #0006; }
+dialog > div { padding: 1rem; }
+dialog h3 { margin: 0 0 .4rem; font-size: 1rem; font-weight: 600; }
+dialog p { margin: 0 0 .9rem; color: var(--muted); font-size: 14px; }
+dialog .actions { justify-content: flex-end; flex-wrap: wrap; }
+dialog .actions button { padding: .35rem .75rem; color: var(--text); border-color: var(--muted); }
+#forget-delete { border-color: var(--high); color: var(--high); }
 @media (max-width: 500px) {
   .wide { display: none; }
   #tag-box {
@@ -183,6 +234,7 @@ details .stats { margin-top: .6rem; }
   #tag-shortcuts button { font-size: 15px; min-height: 44px; padding: 0; }
   #tag-box li { padding: .55rem .5rem; }
   #tag-box .actions button { min-height: 44px; min-width: 5.5rem; }
+  dialog .actions button { min-height: 44px; }
   #totals dd { font-size: 1rem; }
   .stats { grid-template-columns: repeat(2, 1fr); }
 }
@@ -194,11 +246,18 @@ details .stats { margin-top: .6rem; }
 <path fill="#e3a21a" d="M8 16L32 28V50C32 54 26 54 26 50V48C26 45 21 44 21 41.5C21 38 14 37 14 41C14 44 8 42 8 38Z"/>
 <path fill="#b8740f" d="M56 16L32 28V44C32 48 38 47 38 43.5C38 40 43 39 43 42V52C43 56 49 56 49 52V40C49 37 56 38 56 34Z"/>
 </svg>nanodrip</h1><span id="device"></span></header>
+<nav id="people" aria-label="whose readings" hidden></nav>
 <section id="hero">
   <div><span id="value">--</span> <span id="unit">mg/dL</span>
-    <div id="detail">waiting for the first reading</div></div>
+    <div id="detail">waiting for the first reading</div>
+    <div id="soon"></div>
+    <p id="nudge" hidden></p></div>
   <button id="add-tag" type="button" title="add a tag" aria-label="add a tag">+</button>
 </section>
+<div id="expired-banner" role="alert" hidden>
+  <div><strong id="expired-title">sensor expired</strong><p id="expired-text"></p></div>
+  <button id="pair-expired" type="button">pair new sensor</button>
+</div>
 <div id="controls">
   <nav id="ranges"></nav>
   <div id="selection"><span id="selection-label"></span><span id="zoom-hint"></span>
@@ -260,19 +319,16 @@ details .stats { margin-top: .6rem; }
 <details id="settings">
 <summary>settings</summary>
 <details id="sensor">
-  <summary>sensor pairing</summary>
+  <summary>people and sensors</summary>
   <div id="sensor-status"></div>
-  <form id="pair-form">
-    <label>pairing code, from the sensor applicator
-      <input id="code" autocomplete="off" inputmode="text" maxlength="6" required></label>
-    <div class="actions">
-      <button type="submit">pair new sensor</button>
-      <button type="button" id="forget">forget sensor</button>
-    </div>
+  <div id="people-list"></div>
+  <form id="person-form" class="inline person">
+    <label>someone else<input id="person-name" placeholder="name" autocomplete="off" maxlength="24" required></label>
+    <button type="submit">add person</button>
   </form>
 </details>
 <details id="range">
-  <summary>target range</summary>
+  <summary id="range-title">target range</summary>
   <div id="target-status"></div>
   <form id="target-form">
     <label>low (mg/dL)<input id="target-low" type="number" min="40" max="400" required></label>
@@ -300,10 +356,28 @@ details .stats { margin-top: .6rem; }
   </form>
 </details>
 </details>
+<dialog id="forget-dialog" aria-labelledby="forget-title">
+  <div>
+    <h3 id="forget-title"></h3>
+    <p id="forget-text"></p>
+    <div class="actions">
+      <button id="forget-cancel" type="button">cancel</button>
+      <button id="forget-keep" type="button">keep history</button>
+      <button id="forget-delete" type="button">delete history</button>
+    </div>
+  </div>
+</dialog>
 <div id="source" hidden></div>
 <footer>experimental. do not use for treatment decisions.</footer>
 <script>
 const REFRESH_MS = 30000
+/// two days of readings come first on a visit, enough for the default range.
+const FIRST_ROWS = 576
+/// readings never change once stored, so the browser keeps them between visits.
+/// IndexedDB, as localStorage would fill up within months.
+const CACHE_DB = "nanodrip"
+const CACHE_STORE = "cache"
+const CACHE_KEY = "readings"
 const STALE_SECONDS = 1200
 const TABLE_ROWS = 50
 const MIN_DRAG_PIXELS = 8
@@ -327,7 +401,7 @@ const CONTROLS_HINT = matchMedia("(hover: hover)").matches
 const NARROW_WIDTH = 500
 const DEFAULT_HOURS = 24
 const ALL_HISTORY = null
-const RANGES = [["3h", 3], ["12h", 12], ["24h", 24], ["7d", 168], ["max", ALL_HISTORY]]
+const RANGES = [["3h", 3], ["12h", 12], ["24h", 24], ["3d", 72], ["7d", 168], ["max", ALL_HISTORY]]
 const CHART_PADDING = 10
 const EPISODE_SECONDS = 900
 const FULL_DAYS = 14
@@ -336,6 +410,7 @@ const STABLE_CV = 36
 const READING_SECONDS = 300
 const MAX_HOLD_SECONDS = 900
 const OK_STATE = 6
+const INACTIVE_STATES = [1, 15, 24]
 const DEFAULT_PROFILE = "typical"
 const CONSENSUS = "international consensus on time in range (Battelino 2019)"
 /// [label, address, what the source says].
@@ -366,9 +441,28 @@ const FRESH_SECONDS = 900
 const FIT_SECONDS = 1800
 const SOON_SECONDS = 1800
 const SOON_BEFORE = 3 * HOUR_SECONDS
-/// the cone around the next 30 minutes is for illustration, not a measured error.
+/// the window ahead, until there are enough past outcomes to measure it.
 const SOON_SPREAD = 15
 const MIN_FIT_POINTS = 4
+/// the window holds 8 in 10 past outcomes, around their middle.
+const WINDOW_SHARES = [0.1, 0.5, 0.9]
+const WINDOW_TEXT = "8 in 10 past readings at this speed landed in this range"
+const WINDOW_STEPS = [600, 1200, 1800]
+/// in mg/dL per second: falling fast, falling, flat, rising, rising fast.
+const SPEED_EDGES = [-1, -0.3, 0.3, 1].map(perMinute => perMinute / 60)
+const MIN_OUTCOMES = 20
+/// the first two speeds fall, and for them the low point matters, not the peak.
+const FALLING_SPEEDS = 2
+/// readings needed in the 30 minutes after a past moment to trust its extreme.
+const MIN_AHEAD = 5
+const SENSOR_RANGE = [40, 400]
+/// how many readings back a past fit looks, more than half an hour holds.
+const FIT_LOOKBACK = 12
+/// the walk nudge, from the history: after a meal and rising this fast, a
+/// high followed most of the time.
+const NUDGE_AFTER_MEAL = 2 * HOUR_SECONDS
+const NUDGE_RISE = 1
+const NOT_MEALS = ["walk", "nursing"]
 /// a day counts when it holds this share of its readings, as the consensus asks of 14 days.
 const FULL_SHARE = 0.7
 const PAST_DAYS = 14
@@ -465,6 +559,11 @@ let tagRevision = null
 let refreshing = false
 let refreshAgain = false
 let tagBox = null
+let inactiveSensor = false
+let latestStatus = null
+/// whose readings the page shows, remembered per browser.
+let person = Number(localStorage.getItem("person")) || 0
+let peopleShown = null
 let profile = PROFILES[localStorage.getItem("profile")] ? localStorage.getItem("profile") : DEFAULT_PROFILE
 let score = SCORES[localStorage.getItem("score")] ? localStorage.getItem("score") : DEFAULT_SCORE
 
@@ -515,13 +614,102 @@ const ERRORS = {
   "protocol": "unexpected message from the sensor",
   "timeout": "the sensor stopped responding"}
 
+const html = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props)
+  node.append(...children)
+  return node
+}
+
+const isInactive = latest => Boolean(latest && INACTIVE_STATES.includes(latest.state))
+const sensorName = (sensors, id) => sensors.find(s => s.id === id)?.name || id
+
+function focusPairing(id) {
+  $("settings").open = $("sensor").open = true
+  const input = $("people-list").querySelector(`.person[data-person="${id}"] input`)
+  if (input) {
+    input.scrollIntoView({behavior: "smooth", block: "center"})
+    input.focus()
+  }
+}
+
+function promptForget(who, pairing, label, sensors) {
+  const held = sensors.find(s => s.id === pairing.sensor)?.count || 0
+  const dialog = $("forget-dialog")
+  $("forget-title").textContent = `forget ${label}?`
+  $("forget-text").textContent = held
+    ? `keep its ${held} reading${held === 1 ? "" : "s"} on this device, or delete them permanently?`
+    : "keep this sensor's history on this device, or delete it permanently?"
+  const submit = async deleteHistory => {
+    dialog.close()
+    const ok = deleteHistory
+      ? await post("/api/forget", {pairing: pairing.id, history: "delete"})
+      : await post("/api/forget", {pairing: pairing.id})
+    if (ok && deleteHistory && who.id === person) {
+      readings = []
+      saveCache([])
+    }
+  }
+  $("forget-cancel").onclick = () => dialog.close()
+  $("forget-keep").onclick = () => submit(false)
+  $("forget-delete").onclick = () => submit(true)
+  dialog.onclick = event => { if (event.target === dialog) dialog.close() }
+  dialog.showModal()
+}
+
+/// one person's name, sensors and a way to pair the next one.
+function personSettings(who, sensors) {
+  const rename = plainButton("rename", () => {
+    const name = prompt("new name", who.name)
+    if (name) post("/api/person", {id: who.id, name})
+  })
+  const rows = who.pairings.map(pairing => {
+    const label = pairing.sensor ? sensorName(sensors, pairing.sensor) : "new sensor"
+    const forget = plainButton("forget", () => {
+      if (!pairing.sensor) {
+        if (confirm(`forget ${label}?`)) post("/api/forget", {pairing: pairing.id})
+        return
+      }
+      promptForget(who, pairing, label, latestStatus?.sensors || sensors)
+    })
+    const inactive = isInactive(who.latest) && pairing.sensor === who.latest.sensor
+    const noteText = inactive ? stateName(who.latest.state) : pairing.sensor ? "paired" : "waiting for it to be found"
+    const note = html("small", {className: inactive ? "expired-note" : ""}, noteText)
+    return html("li", {}, html("span", {}, `${label} `, note), forget)
+  })
+  const earlier = sensors.filter(s => s.person === who.id && !who.pairings.some(p => p.sensor === s.id))
+  const notes = [who.pairings.length ? "" : "no sensor paired.",
+    earlier.length ? `${earlier.length} earlier sensor${earlier.length > 1 ? "s" : ""}.` : ""].filter(Boolean)
+  if (notes.length) rows.push(html("li", {}, html("small", {}, notes.join(" "))))
+  const code = html("input", {autocomplete: "off", maxLength: 6, required: true})
+  const form = html("form", {className: "inline"},
+    html("label", {}, "pairing code, from the sensor applicator", code), html("button", {type: "submit"}, "pair"))
+  form.onsubmit = event => {
+    event.preventDefault()
+    if (confirm(`pair a new sensor for ${who.name}? the history on this device is kept.`)) {
+      post("/api/pair", {code: code.value.trim(), person: who.id})
+    }
+  }
+  const card = html("div", {className: "person"}, html("h3", {}, who.name, rename), html("ul", {}, ...rows), form)
+  card.dataset.person = who.id
+  return card
+}
+
 function renderSensor(status) {
-  const lines = [status.paired ? "sensor paired" : "no sensor paired",
-    status.certificates ? "certificates saved" : "certificates missing"]
+  latestStatus = status
+  const lines = [status.certificates ? "certificates saved" : "certificates missing"]
   if (status.last_error) lines.push(ERRORS[status.last_error] || status.last_error)
   $("sensor-status").textContent = lines.join(" / ")
   if (!status.paired) $("settings").open = $("sensor").open = true
   $("wifi-status").textContent = status.wifi_ssid ? `network: ${status.wifi_ssid}` : "hosting setup network"
+  // drawn again only on a change, and never under someone typing a code
+  const shown = JSON.stringify([
+    status.people.map(p => [p.name, p.pairings, isInactive(p.latest) ? [p.latest.sensor, p.latest.state] : null]),
+    status.sensors.map(s => s.person),
+  ])
+  if (shown !== peopleShown && !$("people-list").contains(document.activeElement)) {
+    peopleShown = shown
+    $("people-list").replaceChildren(...status.people.map(who => personSettings(who, status.sensors)))
+  }
 }
 
 async function post(path, fields) {
@@ -532,16 +720,14 @@ async function post(path, fields) {
   return response.ok
 }
 
-$("pair-form").onsubmit = event => {
+$("person-form").onsubmit = async event => {
   event.preventDefault()
-  if (confirm("pair a new sensor? the history on this device is kept.")) {
-    post("/api/pair", {code: $("code").value.trim()})
-  }
+  if (await post("/api/person", {name: $("person-name").value})) $("person-form").reset()
 }
 $("target-form").onsubmit = async event => {
   event.preventDefault()
   const response = await fetch("/api/target", {method: "POST", headers: {"x-nanodrip": "1"},
-    body: new URLSearchParams({low: $("target-low").value, high: $("target-high").value}).toString()})
+    body: new URLSearchParams({low: $("target-low").value, high: $("target-high").value, person}).toString()})
   $("target-status").textContent = response.ok ? "saved" : "use whole numbers from 40 to 400, low below high"
   if (response.ok) refresh()
 }
@@ -671,8 +857,9 @@ function renderMqtt(status) {
     : "mqtt is off"
 }
 
-function renderTarget(status) {
-  deviceTarget = [status.target_low, status.target_high]
+function renderTarget(who) {
+  deviceTarget = [who.target_low, who.target_high]
+  $("range-title").textContent = `target range for ${who.name}`
   $("target-status").textContent = `${deviceTarget[0]} to ${deviceTarget[1]} mg/dL, used by "my own range"`
   if (document.activeElement !== $("target-low") && document.activeElement !== $("target-high")) {
     $("target-low").value = deviceTarget[0]
@@ -688,18 +875,60 @@ $("wifi-form").onsubmit = async event => {
     $("wifi-status").textContent = "joining network: this page may stop responding"
   }
 }
-$("forget").onclick = () => {
-  if (confirm("forget this sensor? the history on this device is kept.")) post("/api/forget", {})
+const ageOf = latest => latest.time === null ? null : Date.now() / 1000 - latest.time
+const isStale = latest => ageOf(latest) !== null && ageOf(latest) > STALE_SECONDS
+const shownValue = latest => !latest || latest.glucose === null || isStale(latest) ? "--" : latest.glucose
+
+/// a button per person with their latest value, once there is more than one.
+function renderPeople(status) {
+  $("people").hidden = status.people.length < 2
+  $("people").replaceChildren(...status.people.map(who => {
+    const inactive = isInactive(who.latest)
+    const button = html("button", {type: "button", className: inactive ? "expired" : "",
+      onclick: () => choosePerson(who.id)}, who.name, html("b", {}, inactive ? stateName(who.latest.state) : shownValue(who.latest)))
+    button.setAttribute("aria-pressed", who.id === person)
+    return button
+  }))
 }
 
-function renderHero(status) {
+function renderInactiveBanner(status, who, latest) {
+  const state = stateName(latest.state)
+  const last = readings.findLast(r => r.glucose !== null)
+  const lastAge = last && last.time !== null ? ageText(Date.now() / 1000 - last.time) : null
+  const age = ageOf(latest)
+  $("detail").textContent = last
+    ? [`last reading ${last.glucose} mg/dL`, lastAge].filter(Boolean).join(" / ")
+    : [state, age !== null ? ageText(age) : null].filter(Boolean).join(" / ")
+  const waiting = who.pairings.some(p => !p.sensor)
+  const label = latest.sensor ? sensorName(status.sensors, latest.sensor) : ""
+  const target = label || "this sensor"
+  const banner = $("expired-banner")
+  banner.hidden = false
+  banner.classList.toggle("waiting", waiting)
+  $("expired-title").textContent = waiting ? `sensor ${state}: waiting for new sensor` : `sensor ${state}`
+  $("expired-text").textContent = waiting
+    ? `waiting for the new sensor to connect. no more readings from ${target}.`
+    : `no more readings from ${target}. pair a replacement sensor to continue.`
+  $("pair-expired").textContent = waiting ? "view pairing" : "pair new sensor"
+  $("pair-expired").onclick = () => focusPairing(who.id)
+}
+
+function renderHero(status, who) {
   $("device").textContent = status.device
   renderSensor(status)
-  const latest = status.latest
-  if (!latest) return
-  const age = latest.time === null ? null : Date.now() / 1000 - latest.time
-  const stale = age !== null && age > STALE_SECONDS
-  $("value").textContent = latest.glucose === null || stale ? "--" : latest.glucose
+  const latest = who.latest
+  $("value").textContent = shownValue(latest)
+  inactiveSensor = isInactive(latest)
+  $("value").classList.toggle("muted", inactiveSensor)
+  if (!latest) {
+    $("expired-banner").hidden = true
+    $("detail").textContent = "waiting for the first reading"
+    return
+  }
+  if (inactiveSensor) return renderInactiveBanner(status, who, latest)
+  $("expired-banner").hidden = true
+  const age = ageOf(latest)
+  const stale = isStale(latest)
   const parts = [trendText(latest.trend)]
   if (latest.state !== OK_STATE) parts.unshift(stateName(latest.state))
   if (age !== null) parts.push(ageText(age))
@@ -814,7 +1043,7 @@ function closeTagBox() {
 async function sendTag(path, fields) {
   try {
     const response = await fetch(path, {method: "POST", headers: {"x-nanodrip": "1"},
-      body: new URLSearchParams(fields).toString()})
+      body: new URLSearchParams({...fields, person}).toString()})
     if (response.ok) {
       closeTagBox()
       await refresh()
@@ -1184,9 +1413,11 @@ function renderTypical(today, days, midnight, now) {
     `in range, mean ${spanOf(outcomes.map(weightedMean))} mg/dL. a typical day, not a forecast: meals and activity decide the rest.`
 }
 
-/// a straight line through the last half hour, when there are enough fresh readings.
+/// the last half hour's slope, drawn from the newest reading, when there are
+/// enough fresh readings. starting there misses no more than the fitted line does.
 function soonFit(points, now) {
   const newest = points[points.length - 1]
+  if (!newest) return {problem: "the next 30 minutes needs a reading from the last 15."}
   if (now - newest.time > FRESH_SECONDS) return {problem: `the next 30 minutes needs a reading from the last 15; the newest is ${duration(now - newest.time)} old.`}
   const recent = between(points, newest.time - FIT_SECONDS, newest.time + 1)
   if (recent.length < MIN_FIT_POINTS) return {problem: "the next 30 minutes needs more readings from the last half hour."}
@@ -1194,27 +1425,45 @@ function soonFit(points, now) {
   const meanValue = recent.reduce((s, p) => s + p.glucose, 0) / recent.length
   const slope = recent.reduce((s, p) => s + (p.time - meanTime) * (p.glucose - meanValue), 0) /
     recent.reduce((s, p) => s + (p.time - meanTime) ** 2, 0)
-  return {newest, slope, at: t => meanValue + slope * (t - meanTime)}
+  return {newest, slope, at: t => newest.glucose + slope * (t - newest.time)}
 }
 
 function renderSoon(points, now) {
   const fit = soonFit(points, now)
   if (fit.problem) return hide("soon-chart", "soon-note", fit.problem)
-  const {newest, slope, at} = fit
-  const start = newest.time - SOON_BEFORE, end = newest.time + 2 * SOON_SECONDS, ahead = newest.time + SOON_SECONDS
-  const shown = between(points, start, end)
-  const [lo, hi] = padded(shown.map(p => p.glucose).concat(at(ahead) + SOON_SPREAD, at(ahead) - SOON_SPREAD))
+  const {newest, slope} = fit
+  const start = newest.time - SOON_BEFORE, end = newest.time + 2 * SOON_SECONDS
+  const shown = between(points, start, end), outlook = windowOf(points, fit), last = outlook.at(-1)
+  const turn = turnOf(points, fit)
+  const [lo, hi] = padded(shown.map(p => p.glucose).concat(outlook.flatMap(w => [w.low, w.high]),
+    turn ? [turn.low, turn.high] : []))
   const hours = []
   for (let t = Math.ceil(start / HOUR_SECONDS) * HOUR_SECONDS; t <= end; t += HOUR_SECONDS) hours.push(t)
   const {svg, x, y} = frame("soon-chart", start, end, lo, hi, ticks(lo, hi, 4), hours)
   svg.append(element("path", {class: "line", d: pathOf(shown, x, y)}))
-  svg.append(element("polygon", {class: "spread", points: `${x(newest.time)},${y(at(newest.time))} ` +
-    `${x(ahead)},${y(at(ahead) + SOON_SPREAD)} ${x(ahead)},${y(at(ahead) - SOON_SPREAD)}`}))
-  svg.append(element("line", {class: "projection", x1: x(newest.time), y1: y(at(newest.time)), x2: x(ahead), y2: y(at(ahead))}))
+  drawOutlook(svg, fit, outlook, x, y)
   const perMinute = Math.round(slope * 600) / 10 || 0
-  $("soon-note").textContent = `${perMinute > 0 ? "+" : ""}${perMinute.toFixed(1)} mg/dL per minute over the last 30 minutes: ` +
-    `about ${Math.round(at(ahead))} mg/dL by ${minuteText(ahead)} if nothing changes. the cone is +/- ${SOON_SPREAD} mg/dL, ` +
-    "for illustration. it stops at 30 minutes on purpose."
+  if (turn) drawTurn(svg, turn, x, y)
+  $("soon-note").textContent = `${perMinute > 0 ? "+" : ""}${perMinute.toFixed(1)} mg/dL per minute over the last 30 minutes. ` +
+    `${outlookText(points, fit)}; at ${minuteText(last.time)} about ${Math.round(last.middle)} mg/dL, likely ` +
+    `${Math.round(last.low)} to ${Math.round(last.high)}. ${WINDOW_TEXT}. it stops at 30 minutes on purpose.`
+}
+
+/// the likely peak or low point: its range as a bar, its middle as a dot.
+function drawTurn(svg, turn, x, y) {
+  svg.append(element("line", {class: "turn", x1: x(turn.time), x2: x(turn.time), y1: y(turn.low), y2: y(turn.high)}))
+  svg.append(element("circle", {class: "turn-dot", cx: x(turn.time), cy: y(turn.middle), r: 4}))
+  svg.append(element("text", {class: "axis", x: x(turn.time) - 8, y: y(turn.middle) + 4, "text-anchor": "end"},
+    Math.round(turn.middle)))
+}
+
+/// the likely window and its middle, starting at the newest reading.
+function drawOutlook(svg, fit, outlook, x, y) {
+  const start = `${x(fit.newest.time)},${y(fit.newest.glucose)}`
+  const edge = (key, steps) => steps.map(w => `${x(w.time)},${y(w[key])}`).join(" ")
+  svg.append(element("polygon", {class: "spread",
+    points: `${start} ${edge("high", outlook)} ${edge("low", [...outlook].reverse())}`}))
+  svg.append(element("polyline", {class: "projection", points: `${start} ${edge("middle", outlook)}`}))
 }
 
 /// the score of the 24 hours before each step that has a full day behind it.
@@ -1247,9 +1496,9 @@ function projectScores(points, newest, step, active) {
 }
 
 function renderTrend(points, now) {
-  const active = SCORES[score], newest = points[points.length - 1].time, {start, end} = chartWindow()
+  const active = SCORES[score], newest = points.at(-1)?.time, {start, end} = chartWindow()
   const step = end - start > LONG_WINDOW ? LONG_STEP : HALF_HOUR
-  const samples = scoreSamples(points, start, Math.min(end, newest), step, active)
+  const samples = points.length ? scoreSamples(points, start, Math.min(end, newest), step, active) : []
   if (!samples.length) return hide("trend-chart", "trend-note", "the score needs a full day of readings before the window.")
   const projecting = end >= now - FRESH_SECONDS
   const {rows, used} = projecting ? projectScores(points, newest, step, active) : {rows: [], used: 0}
@@ -1282,11 +1531,119 @@ function renderTrend(points, now) {
 /// how today is going and where the daily score is heading, from all readings held.
 function renderForecast() {
   const points = readings.filter(r => r.time !== null && r.glucose !== null).sort((a, b) => a.time - b.time)
-  if (!points.length) return
   const now = Date.now() / 1000
   renderToday(points, now)
   renderSoon(points, now)
   renderTrend(points, now)
+  renderOutlook(points, now)
+}
+
+let outcomeCache = {key: null}
+
+const speedOf = slope => SPEED_EDGES.filter(edge => slope >= edge).length
+
+const spreadOf = offsets => offsets.length >= MIN_OUTCOMES ? WINDOW_SHARES.map(share => quantile(offsets, share)) : null
+
+const mealBefore = time => tags.filter(t => t.time <= time && time - t.time <= NUDGE_AFTER_MEAL &&
+  !NOT_MEALS.some(word => t.name.includes(word))).pop()
+/// the sensor's own rate follows the last few minutes; the fitted line lags behind it.
+const rateOf = (point, fit) => point.trend ?? fit.slope * 60
+
+/// how readings turned out on this history, by speed: against the line at each
+/// step ahead, where falls tend to level off so their window leans upward, and
+/// the highest and lowest reading within the 30 minutes, with when it came. the
+/// extremes are kept apart by whether a meal came before, as a fast rise after
+/// one went 13 mg/dL higher in the middle while one without was a short bump.
+function lineOutcomes(points) {
+  const key = `${points.length}:${tags.length}`
+  if (outcomeCache.key === key) return outcomeCache
+  const speeds = SPEED_EDGES.length + 1
+  const steps = Array.from({length: speeds}, () => WINDOW_STEPS.map(() => []))
+  const turnSets = () => Array.from({length: speeds}, () => ({up: [], upAt: [], down: [], downAt: []}))
+  const turns = {any: turnSets(), meal: turnSets(), none: turnSets()}
+  for (let i = MIN_FIT_POINTS; i < points.length; i++) {
+    const now = points[i], fit = soonFit(points.slice(Math.max(0, i - FIT_LOOKBACK), i + 1), now.time)
+    if (fit.problem) continue
+    WINDOW_STEPS.forEach((step, k) => {
+      const later = points[lowerBound(points, now.time + step - READING_SECONDS / 2)]
+      if (later && Math.abs(later.time - now.time - step) <= READING_SECONDS / 2)
+        steps[speedOf(fit.slope)][k].push(later.glucose - fit.at(later.time))
+    })
+    const ahead = between(points, now.time + 1, now.time + SOON_SECONDS + READING_SECONDS / 2)
+    if (ahead.length < MIN_AHEAD) continue
+    const top = ahead.reduce((a, b) => b.glucose > a.glucose ? b : a)
+    const bottom = ahead.reduce((a, b) => b.glucose < a.glucose ? b : a)
+    const speed = speedOf(rateOf(now, fit) / 60)
+    for (const set of [turns.any, mealBefore(now.time) ? turns.meal : turns.none]) {
+      set[speed].up.push(top.glucose - now.glucose)
+      set[speed].upAt.push(top.time - now.time)
+      set[speed].down.push(bottom.glucose - now.glucose)
+      set[speed].downAt.push(bottom.time - now.time)
+    }
+  }
+  const summary = set => set.map(t => ({up: spreadOf(t.up), upAt: quantile(t.upAt, 0.5),
+    down: spreadOf(t.down), downAt: quantile(t.downAt, 0.5)}))
+  outcomeCache = {
+    key,
+    steps: steps.map(bin => bin.map(spreadOf)),
+    turns: {any: summary(turns.any), meal: summary(turns.meal), none: summary(turns.none)},
+  }
+  return outcomeCache
+}
+
+/// where the next 30 minutes turn: the highest point, or the lowest while
+/// falling, as the reading that matters is the one at the extreme. moments like
+/// this one, after a meal or not, are used when there are enough of them.
+function turnOf(points, fit) {
+  const speed = speedOf(rateOf(fit.newest, fit) / 60), turns = lineOutcomes(points).turns
+  const kind = speed < FALLING_SPEEDS ? "down" : "up"
+  const context = mealBefore(fit.newest.time) ? "meal" : "none"
+  const turn = turns[context][speed][kind] ? turns[context][speed] : turns.any[speed]
+  const spread = turn[kind]
+  if (!spread) return null
+  const clamp = v => Math.min(SENSOR_RANGE[1], Math.max(SENSOR_RANGE[0], v))
+  const [low, middle, high] = spread.map(offset => clamp(fit.newest.glucose + offset))
+  return {kind, low, middle, high, time: fit.newest.time + turn[`${kind}At`]}
+}
+
+/// the likely range at each step ahead, inside what the sensor can report.
+function windowOf(points, fit) {
+  const bin = lineOutcomes(points).steps[speedOf(fit.slope)]
+  const clamp = v => Math.min(SENSOR_RANGE[1], Math.max(SENSOR_RANGE[0], v))
+  return WINDOW_STEPS.map((step, k) => {
+    const time = fit.newest.time + step, line = fit.at(time), guess = SOON_SPREAD * step / SOON_SECONDS
+    const [low, middle, high] = bin[k] ?? [-guess, 0, guess]
+    return {time, low: clamp(line + low), middle: clamp(line + middle), high: clamp(line + high)}
+  })
+}
+
+/// the turn ahead in words, or the value at 30 minutes while history is short.
+function outlookText(points, fit) {
+  const turn = turnOf(points, fit), range = w => `likely ${Math.round(w.low)} to ${Math.round(w.high)}`
+  if (!turn) {
+    const last = windowOf(points, fit).at(-1)
+    return `in 30 min: about ${Math.round(last.middle)}, ${range(last)}`
+  }
+  const lead = turn.kind === "up" ? "next 30 min: up to about" : "next 30 min: down to about"
+  return `${lead} ${Math.round(turn.middle)} by ${minuteText(turn.time)}, ${range(turn)}`
+}
+
+/// the next 30 minutes in words under the value, and a nudge when it is rising
+/// soon after a meal, which is when a walk has the most to work with.
+function renderOutlook(points, now) {
+  const fit = soonFit(points, now)
+  const line = $("soon"), nudge = $("nudge")
+  line.textContent = ""
+  nudge.hidden = true
+  if (inactiveSensor || fit.problem) return
+  line.textContent = outlookText(points, fit)
+  line.title = WINDOW_TEXT
+  const meal = mealBefore(now), rate = rateOf(fit.newest, fit)
+  if (meal && rate >= NUDGE_RISE && fit.newest.glucose <= target[1]) {
+    nudge.hidden = false
+    nudge.textContent = `rising ${rate.toFixed(1)} mg/dL per minute, ${Math.round((now - meal.time) / 60)} min ` +
+      `after ${meal.name}. a short walk now may soften the peak.`
+  }
 }
 
 function renderChart() {
@@ -1302,8 +1659,14 @@ function renderChart() {
   const shownTags = tags.filter(tag => tag.time >= start && tag.time <= end)
   const values = points.map(p => p.glucose)
   renderStats(points, start, end)
-  const [lo, hi] = padded(values)
-  const x = t => MARGIN.left + (t - start) / (end - start) * (width - MARGIN.left - MARGIN.right)
+  // the live view runs on past now into the next 30 minutes
+  const fit = !selection && !inactiveSensor && points.length ? soonFit(points, end) : {problem: true}
+  const held = readings.filter(r => r.time !== null && r.glucose !== null)
+  const outlook = fit.problem ? [] : windowOf(held, fit)
+  const turn = fit.problem ? null : turnOf(held, fit)
+  const shownEnd = Math.max(end, outlook.length ? outlook.at(-1).time : end)
+  const [lo, hi] = padded(values.concat(outlook.flatMap(w => [w.low, w.high]), turn ? [turn.low, turn.high] : []))
+  const x = t => MARGIN.left + (t - start) / (shownEnd - start) * (width - MARGIN.left - MARGIN.right)
   const y = v => height - MARGIN.bottom - (v - lo) / (hi - lo) * (height - MARGIN.top - MARGIN.bottom)
   const bandTop = Math.min(y(target[1]), y(lo)), bandBottom = Math.min(y(target[0]), y(lo))
   svg.append(element("rect", {class: "band", x: MARGIN.left, y: bandTop,
@@ -1314,7 +1677,7 @@ function renderChart() {
   }
   const spans = width < NARROW_WIDTH ? 2 : 4
   for (let i = 0; i <= spans; i++) {
-    const t = start + (end - start) * i / spans
+    const t = start + (shownEnd - start) * i / spans
     const anchor = i === 0 ? "start" : i === spans ? "end" : "middle"
     svg.append(element("text", {class: "axis", x: x(t), y: height - 6, "text-anchor": anchor},
       end - start > 4 * 86400 ? new Date(t * 1000).toLocaleDateString([], {month: "numeric", day: "numeric"})
@@ -1331,6 +1694,8 @@ function renderChart() {
     defs.append(clip)
     svg.append(element("path", {class: `line ${zone}`, d: path, "clip-path": `url(#zone-${zone})`}))
   }
+  if (outlook.length) drawOutlook(svg, fit, outlook, x, y)
+  if (turn) drawTurn(svg, turn, x, y)
   if (points.length) {
     const last = points[points.length - 1]
     const zone = last.glucose > target[1] ? "above" : last.glucose < target[0] ? "below" : "within"
@@ -1344,7 +1709,7 @@ function renderChart() {
     const px = event.clientX - svg.getBoundingClientRect().left
     return Math.min(plotRight, Math.max(plotLeft, px))
   }
-  const timeAt = px => start + (px - plotLeft) / (plotRight - plotLeft) * (end - start)
+  const timeAt = px => start + (px - plotLeft) / (plotRight - plotLeft) * (shownEnd - start)
   const band = element("rect", {class: "selecting", y: MARGIN.top, width: 0,
     height: height - MARGIN.top - MARGIN.bottom})
   svg.append(band)
@@ -1459,6 +1824,41 @@ const fetchJson = path => fetch(path).then(r => {
   return r.json()
 })
 const readingKey = r => `${r.sensor}:${r.clock}`
+const forPerson = path => `${path}${path.includes("?") ? "&" : "?"}person=${person}`
+const cacheKey = () => `${CACHE_KEY}:${person}`
+
+function cacheStore(mode) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open(CACHE_DB, 1)
+    open.onupgradeneeded = () => open.result.createObjectStore(CACHE_STORE)
+    open.onsuccess = () => resolve(open.result.transaction(CACHE_STORE, mode).objectStore(CACHE_STORE))
+    open.onerror = () => reject(open.error)
+  })
+}
+
+/// the readings held from an earlier visit. without storage, as in some private
+/// windows, a visit simply fetches the history.
+async function loadCache() {
+  try {
+    const store = await cacheStore("readonly")
+    return await new Promise(resolve => {
+      const get = store.get(cacheKey())
+      get.onsuccess = () => resolve(Array.isArray(get.result) ? get.result : [])
+      get.onerror = () => resolve([])
+    })
+  } catch {
+    return []
+  }
+}
+
+async function saveCache(rows) {
+  const key = cacheKey()
+  try {
+    (await cacheStore("readwrite")).put(rows, key)
+  } catch {
+    // the page works the same without it
+  }
+}
 
 /// usually only new readings arrived, so the newest few are fetched along with
 /// the last one held. if that one is not first, a backfill landed among older
@@ -1466,12 +1866,34 @@ const readingKey = r => `${r.sensor}:${r.clock}`
 async function fetchReadings(count) {
   const added = count - readings.length
   if (readings.length && added > 0) {
-    const newest = await fetchJson(`/api/readings?limit=${added + 1}`)
+    const newest = await fetchJson(forPerson(`/api/readings?limit=${added + 1}`))
     const last = readings[readings.length - 1]
     if (newest.length === added + 1 && readingKey(newest[0]) === readingKey(last))
       return readings.concat(newest.slice(1))
   }
-  return fetchJson("/api/readings")
+  return fetchJson(forPerson("/api/readings"))
+}
+
+/// shows someone else: their readings and tags start from their own cache.
+async function choosePerson(id) {
+  if (id === person) return
+  person = id
+  localStorage.setItem("person", id)
+  readings = []
+  tags = []
+  tagRevision = null
+  selection = null
+  outcomeCache = {key: null}
+  inactiveSensor = false
+  $("expired-banner").hidden = true
+  $("value").classList.remove("muted")
+  closeTagBox()
+  const cached = await loadCache()
+  if (person === id && !readings.length) readings = cached
+  renderRanges()
+  renderChart()
+  renderTable()
+  refresh()
 }
 
 /// history rarely changes, so it is held here and only fetched again when the
@@ -1490,19 +1912,45 @@ async function refresh() {
   refreshing = false
 }
 
+/// what arrives for someone no longer shown is dropped, and fetched again for
+/// whoever is shown now.
 async function update() {
+  const asked = person
+  const switched = () => {
+    refreshAgain ||= asked !== person
+    return asked !== person
+  }
   try {
     const status = await fetchJson("/api/status")
-    if (status.count !== readings.length) readings = await fetchReadings(status.count)
-    if (status.tag_revision !== tagRevision) {
-      tags = await fetchJson("/api/tags")
-      tagRevision = status.tag_revision
-    }
-    renderTarget(status)
+    const who = status.people.find(p => p.id === person)
+    if (!who) return choosePerson(status.people[0].id)
+    const held = readings
+    // a first visit draws recent days at once, then waits for the long history
+    const first = !readings.length && who.count > FIRST_ROWS
+    // a log wiped or restored can reach the same count with other readings
+    const moved = who.latest && readings.length && readingKey(who.latest) !== readingKey(readings.at(-1))
+    let rows = readings
+    if (first) rows = await fetchJson(forPerson(`/api/readings?limit=${FIRST_ROWS}`))
+    else if (who.count !== readings.length || moved) rows = await fetchReadings(who.count)
+    const fresh = status.tag_revision === tagRevision ? tags : await fetchJson(forPerson("/api/tags"))
+    if (switched()) return
+    readings = rows
+    tags = fresh
+    tagRevision = status.tag_revision
+    renderPeople(status)
+    renderTarget(who)
     renderMqtt(status)
-    renderHero(status)
+    renderHero(status, who)
     renderChart()
     renderTable()
+    if (first) {
+      rows = await fetchJson(forPerson("/api/readings"))
+      if (switched()) return
+      readings = rows
+      renderChart()
+      renderTable()
+    }
+    if (readings !== held) saveCache(readings)
   } catch {
     $("detail").textContent = "device unreachable"
   }
@@ -1512,8 +1960,14 @@ $("zoom-hint").textContent = CONTROLS_HINT
 $("add-tag").onclick = () => openTagBox(currentMinute(), undefined, true)
 $("chart").addEventListener("wheel", onChartWheel, {passive: false})
 renderRanges()
-refresh()
-setInterval(refresh, REFRESH_MS)
+loadCache().then(cached => {
+  if (!readings.length && cached.length) {
+    readings = cached
+    renderChart()
+  }
+  refresh()
+  setInterval(refresh, REFRESH_MS)
+})
 addEventListener("resize", renderChart)
 </script>
 </body>

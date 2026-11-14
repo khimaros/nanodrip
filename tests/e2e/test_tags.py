@@ -277,6 +277,19 @@ def test_page_tracks_today_and_a_daily_score(tmp_path):
         assert used in page
 
 
+def test_page_shows_the_next_half_hour_and_a_walk_nudge(tmp_path):
+    run = start(tmp_path)
+    conn = http.client.HTTPConnection("127.0.0.1", run.http_port, timeout=5)
+    conn.request("GET", "/")
+    page = conn.getresponse().read().decode("ascii")
+    run.close()
+    hero = page[page.index('<section id="hero">'):page.index("</section>")]
+    assert 'id="soon"' in hero and 'id="nudge"' in hero
+    for used in ("next 30 min: up to about", "next 30 min: down to about",
+                 "a short walk now may soften the peak", "8 in 10 past readings"):
+        assert used in page
+
+
 def test_page_uses_tags_and_scroll_controls(tmp_path):
     run = start(tmp_path)
     conn = http.client.HTTPConnection("127.0.0.1", run.http_port, timeout=5)
@@ -284,5 +297,5 @@ def test_page_uses_tags_and_scroll_controls(tmp_path):
     page = conn.getresponse().read().decode("ascii")
     run.close()
     for used in ("/api/tags", "/api/tag/remove", "shift+scroll", "ctrl+scroll", '"wheel"',
-                 "ctrl+drag to zoom"):
+                 "ctrl+drag to zoom", '["24h", 24], ["3d", 72], ["7d", 168]'):
         assert used in page

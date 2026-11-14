@@ -8,7 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::feed::{Shared, MIN_VALID_UNIX};
-use crate::store::{hex_id, name_text, SensorId};
+use crate::people::{sensor_from_hex, People, PersonId};
+use crate::settings::Settings;
+use crate::store::{hex_id, name_text, Entry, SensorId, Store};
 use crate::tags::{clean_name, Tag};
 
 const INDEX: &str = include_str!("index.html");
@@ -45,8 +47,8 @@ enum Body {
     Text(String),
     Static(&'static str),
     /// written as it is read: years of history do not fit in memory as json.
-    Readings(usize, Option<SensorId>),
-    Tags,
+    Readings(usize, Option<Vec<SensorId>>),
+    Tags(Option<PersonId>),
 }
 
 struct Response {
@@ -72,10 +74,7 @@ fn json(body: Body) -> Response {
 }
 
 fn number_param(query: &str, name: &str) -> Option<usize> {
-    query
-        .split('&')
-        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
-        .and_then(|value| value.parse().ok())
+    text_param(query, name)?.parse().ok()
 }
 
 fn exact_param(query: &str, start: &str, end: &str) -> Option<(u64, u64)> {
@@ -83,35 +82,50 @@ fn exact_param(query: &str, start: &str, end: &str) -> Option<(u64, u64)> {
     Some((range.0 as u64, range.1 as u64))
 }
 
-fn sensor_param(query: &str) -> Option<SensorId> {
-    let text = query
+fn text_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query
         .split('&')
-        .find_map(|pair| pair.strip_prefix("sensor="))?;
-    let mut id = [0u8; 6];
-    let bytes = text.as_bytes().as_chunks::<2>();
-    for (out, pair) in id.iter_mut().zip(bytes.0) {
-        *out = hex_digit(pair[0])? << 4 | hex_digit(pair[1])?;
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+}
+
+fn person_param(query: &str) -> Option<PersonId> {
+    text_param(query, "person")?.parse().ok()
+}
+
+/// the sensors of one person, held at the time of asking.
+fn sensors_of(shared: &Shared, person: PersonId) -> Vec<SensorId> {
+    let people = shared.settings.lock().unwrap().people.clone();
+    let sensors = shared.store.lock().unwrap().sensors();
+    let owned = sensors.iter().filter(|s| people.owner(&s.id) == person);
+    owned.map(|s| s.id).collect()
+}
+
+/// narrows history to one sensor or one person; none means everything.
+fn filter_param(shared: &Shared, query: &str) -> Option<Vec<SensorId>> {
+    if let Some(sensor) = text_param(query, "sensor") {
+        return Some(sensor_from_hex(sensor).into_iter().collect());
     }
-    (bytes.0.len() == id.len() && bytes.1.is_empty()).then_some(id)
+    person_param(query).map(|person| sensors_of(shared, person))
 }
 
 fn summary_json(shared: &Shared, query: &str) -> String {
     let hours = number_param(query, "hours").map_or(DEFAULT_SUMMARY_HOURS, |hours| {
         hours.min(MAX_SUMMARY_HOURS) as u32
     });
-    let filter = sensor_param(query);
+    let filter = filter_param(shared, query);
+    let filter = filter.as_deref();
     let timed = exact_param(query, "since", "until");
     let clocks = exact_param(query, "from", "to");
-    let target = shared.settings.lock().unwrap().target();
+    let person = person_param(query).unwrap_or_default();
+    let target = shared.settings.lock().unwrap().people.target(person);
     let store = shared.store.lock().unwrap();
-    let base = store.latest().and_then(|e| e.time).map_or(0, |t| {
-        let clock = store.latest().map_or(0, |e| e.clock);
+    let base = store.latest(filter).and_then(|e| e.time).map_or(0, |t| {
+        let clock = store.latest(filter).map_or(0, |e| e.clock);
         t - u64::from(clock)
     });
     let exact = timed.or(clocks.map(|(from, to)| (from + base, to + base)));
-    let range =
-        exact.unwrap_or_else(|| store.recent_range(hours * SECONDS_PER_HOUR, filter.as_ref()));
-    let totals = store.range_totals(range, target, filter.as_ref());
+    let range = exact.unwrap_or_else(|| store.recent_range(hours * SECONDS_PER_HOUR, filter));
+    let totals = store.range_totals(range, target, filter);
     let mean = totals
         .mean()
         .map_or("null".to_string(), |mean| format!("{mean:.1}"));
@@ -177,22 +191,54 @@ fn json_string(value: &str) -> String {
     out
 }
 
+fn optional_json(entry: Option<Entry>) -> String {
+    entry.map_or("null".to_string(), |e| e.to_json())
+}
+
+/// each person with their range, history and pairings. a pairing shows only
+/// its sensor: codes and keys never leave.
+fn people_json(store: &Store, people: &People) -> String {
+    let sensors = store.sensors();
+    let listed: Vec<String> = people.people.iter().enumerate().map(|(at, person)| {
+        let id = at as PersonId;
+        let owned: Vec<_> = sensors.iter().filter(|s| people.owner(&s.id) == id).collect();
+        let count: usize = owned.iter().map(|s| s.count).sum();
+        let owned: Vec<SensorId> = owned.iter().map(|s| s.id).collect();
+        let pairings: Vec<String> = people.pairings.iter().enumerate()
+            .filter(|(_, p)| p.person == id)
+            .map(|(at, p)| {
+                let sensor = p.sensor.map_or("null".to_string(), |s| format!(r#""{}""#, hex_id(&s)));
+                format!(r#"{{"id":{at},"sensor":{sensor}}}"#)
+            })
+            .collect();
+        let (low, high) = people.target(id);
+        format!(
+            r#"{{"id":{id},"name":{},"target_low":{low},"target_high":{high},"count":{count},"latest":{},"pairings":[{}]}}"#,
+            json_string(&person.name),
+            optional_json(store.latest(Some(&owned))),
+            pairings.join(","),
+        )
+    }).collect();
+    listed.join(",")
+}
+
 /// reports pairing as flags only: the code, certificates and wifi password
 /// never leave.
 fn status_json(shared: &Shared) -> String {
     let store = shared.store.lock().unwrap();
     let settings = shared.settings.lock().unwrap();
-    let latest = store.latest().map_or("null".to_string(), |e| e.to_json());
+    let latest = optional_json(store.latest(None));
     let sensors: Vec<String> = store
         .sensors()
         .iter()
         .filter(|sensor| sensor.count > 0)
         .map(|sensor| {
             format!(
-                r#"{{"id":"{}","name":{},"count":{}}}"#,
+                r#"{{"id":"{}","name":{},"count":{},"person":{}}}"#,
                 hex_id(&sensor.id),
                 json_string(&name_text(&sensor.name)),
                 sensor.count,
+                settings.people.owner(&sensor.id),
             )
         })
         .collect();
@@ -210,7 +256,7 @@ fn status_json(shared: &Shared) -> String {
     format!(
         concat!(
             r#"{{"device":{},"latest":{},"count":{},"capacity":{},"free_memory":{},"free_internal":{},"#,
-            r#""sensors":[{}],"mqtt_pending":{},"#,
+            r#""sensors":[{}],"people":[{}],"mqtt_pending":{},"#,
             r#""paired":{},"certificates":{},"wifi_ssid":{},"last_error":{},"#,
             r#""target_low":{},"target_high":{},"mqtt_broker":{},"tag_revision":{}}}"#
         ),
@@ -221,13 +267,14 @@ fn status_json(shared: &Shared) -> String {
         shared.free_memory.load(Ordering::Relaxed),
         shared.free_internal.load(Ordering::Relaxed),
         sensors.join(","),
+        people_json(&store, &settings.people),
         shared.pending.load(Ordering::Relaxed),
         settings.paired(),
         settings.has_certificates(),
         wifi_ssid,
         last_error,
-        settings.target().0,
-        settings.target().1,
+        settings.people.target(0).0,
+        settings.people.target(0).1,
         mqtt_broker,
         tag_revision,
     )
@@ -249,22 +296,41 @@ fn tag_result(result: std::io::Result<bool>) -> Response {
     }
 }
 
-fn tag_field(body: &str, name: &str) -> Option<Tag> {
+/// the person a change is for, the first one unless named; none if there is
+/// no such person.
+fn person_field(body: &str, shared: &Shared) -> Option<PersonId> {
+    let text = form_value(body, "person");
+    let person = if text.is_empty() {
+        0
+    } else {
+        text.parse().ok()?
+    };
+    shared
+        .settings
+        .lock()
+        .unwrap()
+        .people
+        .exists(person)
+        .then_some(person)
+}
+
+fn tag_field(body: &str, name: &str, person: PersonId) -> Option<Tag> {
     let time: u32 = form_value(body, "time").parse().ok()?;
     let name = clean_name(&form_value(body, name))?;
-    (u64::from(time) >= MIN_VALID_UNIX).then_some(Tag { time, name })
+    (u64::from(time) >= MIN_VALID_UNIX).then_some(Tag { time, name, person })
 }
 
 /// `old` turns adding into renaming, as one change to the log.
 fn post_tag(body: &str, shared: &Shared) -> Response {
-    let Some(tag) = tag_field(body, "name") else {
+    let person = person_field(body, shared);
+    let Some(tag) = person.and_then(|person| tag_field(body, "name", person)) else {
         return applied(false);
     };
     let mut tags = shared.tags.lock().unwrap();
     tag_result(if form_value(body, "old").is_empty() {
         tags.add(tag).map(|_| true)
     } else {
-        match tag_field(body, "old") {
+        match tag_field(body, "old", tag.person) {
             Some(old) => tags.rename(&old, tag.name),
             None => Ok(false),
         }
@@ -272,21 +338,124 @@ fn post_tag(body: &str, shared: &Shared) -> Response {
 }
 
 fn post_tag_removal(body: &str, shared: &Shared) -> Response {
-    let Some(tag) = tag_field(body, "name") else {
+    let person = person_field(body, shared);
+    let Some(tag) = person.and_then(|person| tag_field(body, "name", person)) else {
         return applied(false);
     };
     tag_result(shared.tags.lock().unwrap().remove(&tag))
+}
+
+/// a name adds a person, and with `id` renames one.
+fn post_person(body: &str, people: &mut People) -> bool {
+    let name = form_value(body, "name");
+    match form_value(body, "id").as_str() {
+        "" => people.add(&name),
+        id => id.parse().is_ok_and(|id| people.rename(id, &name)),
+    }
+}
+
+fn delete_targets(
+    at: Option<usize>,
+    person: PersonId,
+    people: &People,
+    store: &Store,
+) -> Vec<SensorId> {
+    if let Some(at) = at {
+        return people.pairings[at].sensor.into_iter().collect();
+    }
+    let mut ids: Vec<SensorId> = people
+        .pairings
+        .iter()
+        .filter(|p| p.person == person)
+        .filter_map(|p| p.sensor)
+        .collect();
+    for sensor in store.sensors() {
+        if people.owner(&sensor.id) == person && !ids.contains(&sensor.id) {
+            ids.push(sensor.id);
+        }
+    }
+    ids
+}
+
+/// `pairing` forgets one sensor; without it, all of a person's go.
+/// `history=delete` drops their stored readings and flash sectors too.
+fn post_forget(body: &str, shared: &Shared) -> Response {
+    let Some(person) = person_field(body, shared) else {
+        return applied(false);
+    };
+    let delete = match form_value(body, "history").as_str() {
+        "" | "keep" => false,
+        "delete" => true,
+        _ => return applied(false),
+    };
+    let pairing = form_value(body, "pairing");
+    let at = if pairing.is_empty() {
+        None
+    } else if let Ok(at) = pairing.parse::<usize>() {
+        Some(at)
+    } else {
+        return applied(false);
+    };
+    let mut store = shared.store.lock().unwrap();
+    let mut settings = shared.settings.lock().unwrap();
+    let mut history = shared.log.lock().unwrap();
+    if at.is_some_and(|at| at >= settings.people.pairings.len()) {
+        return applied(false);
+    }
+    let ids = if delete {
+        delete_targets(at, person, &settings.people, &store)
+    } else {
+        Vec::new()
+    };
+    if !ids.is_empty() {
+        if let Some(ring) = history.ring.as_mut() {
+            if ring.erase_sensors(&ids).is_err() {
+                return text("500 Internal Server Error", "could not delete\n");
+            }
+        }
+        history.unsaved.retain(|entry| !ids.contains(&entry.sensor));
+        store.remove_sensors(&ids);
+        shared.history_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+    match at {
+        Some(at) => {
+            settings.people.forget(at);
+        }
+        None => settings.people.forget_all(person),
+    }
+    if !ids.is_empty() {
+        settings.people.drop_owners(&ids);
+    }
+    applied(true)
 }
 
 fn route_post(path: &str, body: &str, shared: &Shared) -> Response {
     match path {
         "/api/tag" => return post_tag(body, shared),
         "/api/tag/remove" => return post_tag_removal(body, shared),
+        "/api/forget" => return post_forget(body, shared),
         _ => {}
     }
+    let person = person_field(body, shared);
     let mut settings = shared.settings.lock().unwrap();
+    let people = &mut settings.people;
+    match (path, person) {
+        ("/api/person", _) => applied(post_person(body, people)),
+        ("/api/assign", Some(person)) => {
+            let sensor = sensor_from_hex(&form_value(body, "sensor"));
+            applied(sensor.is_some_and(|sensor| people.assign(sensor, person)))
+        }
+        ("/api/pair", Some(person)) => applied(people.pair(person, &form_value(body, "code"))),
+        ("/api/target", Some(person)) => {
+            applied(people.set_target(person, &form_value(body, "low"), &form_value(body, "high")))
+        }
+        ("/api/assign" | "/api/pair" | "/api/target", None) => applied(false),
+        _ => route_settings(path, body, &mut settings),
+    }
+}
+
+fn route_settings(path: &str, body: &str, settings: &mut Settings) -> Response {
     match path {
-        "/api/pair" => applied(settings.pair(&form_value(body, "code"))),
         "/api/certificates" => applied(settings.set_certificates(
             &form_value(body, "p1"),
             &form_value(body, "p2"),
@@ -295,18 +464,11 @@ fn route_post(path: &str, body: &str, shared: &Shared) -> Response {
         "/api/wifi" => {
             applied(settings.set_wifi(&form_value(body, "ssid"), &form_value(body, "password")))
         }
-        "/api/target" => {
-            applied(settings.set_target(&form_value(body, "low"), &form_value(body, "high")))
-        }
         "/api/mqtt" => applied(settings.set_mqtt(
             &form_value(body, "address"),
             &form_value(body, "user"),
             &form_value(body, "password"),
         )),
-        "/api/forget" => {
-            settings.forget();
-            applied(true)
-        }
         _ => text("405 Method Not Allowed", "method not allowed\n"),
     }
 }
@@ -336,9 +498,9 @@ fn route(request: &Request, shared: &Shared) -> Response {
         "/api/summary" => json(Body::Text(summary_json(shared, query))),
         "/api/readings" => json(Body::Readings(
             number_param(query, "limit").unwrap_or(usize::MAX),
-            sensor_param(query),
+            filter_param(shared, query),
         )),
-        "/api/tags" => json(Body::Tags),
+        "/api/tags" => json(Body::Tags(person_param(query))),
         _ => text("404 Not Found", "not found\n"),
     }
 }
@@ -436,11 +598,11 @@ fn handle(mut stream: TcpStream, shared: &Shared, downloads: &AtomicUsize) -> st
         Body::Static(body) => write_body(&mut stream, status, content_type, body),
         Body::Readings(limit, filter) => {
             write_open_head(&mut stream, status, content_type)?;
-            stream_readings(&mut stream, shared, limit, filter.as_ref())
+            stream_readings(&mut stream, shared, limit, filter.as_deref())
         }
-        Body::Tags => {
+        Body::Tags(person) => {
             write_open_head(&mut stream, status, content_type)?;
-            stream_tags(&mut stream, shared)
+            stream_tags(&mut stream, shared, person)
         }
     }
 }
@@ -478,7 +640,7 @@ fn stream_readings(
     stream: &mut TcpStream,
     shared: &Shared,
     limit: usize,
-    filter: Option<&SensorId>,
+    filter: Option<&[SensorId]>,
 ) -> std::io::Result<()> {
     let mut instant = shared.store.lock().unwrap().tail_start(limit, filter);
     let mut remaining = limit;
@@ -504,26 +666,35 @@ fn stream_readings(
     stream.write_all(if separator == "[" { b"[]" } else { b"]" })
 }
 
-/// writes every tag as a json array, without holding them for a slow client.
-fn stream_tags(stream: &mut TcpStream, shared: &Shared) -> std::io::Result<()> {
+/// writes every tag, or one person's, as a json array, without holding them
+/// for a slow client.
+fn stream_tags(
+    stream: &mut TcpStream,
+    shared: &Shared,
+    person: Option<PersonId>,
+) -> std::io::Result<()> {
     let mut from = 0;
     let mut separator = "[";
     loop {
         let mut chunk = String::new();
         let tags = shared.tags.lock().unwrap();
-        for tag in tags.page(from, PAGE_ROWS) {
-            let name = json_string(&tag.name);
-            chunk.push_str(&format!(
-                r#"{separator}{{"time":{},"name":{name}}}"#,
-                tag.time
-            ));
-            separator = ",";
-            from += 1;
-        }
-        drop(tags);
-        if chunk.is_empty() {
+        let page = tags.page(from, PAGE_ROWS);
+        if page.is_empty() {
             break;
         }
+        from += page.len();
+        for tag in page
+            .iter()
+            .filter(|tag| person.is_none_or(|p| tag.person == p))
+        {
+            let name = json_string(&tag.name);
+            chunk.push_str(&format!(
+                r#"{separator}{{"time":{},"name":{name},"person":{}}}"#,
+                tag.time, tag.person
+            ));
+            separator = ",";
+        }
+        drop(tags);
         stream.write_all(chunk.as_bytes())?;
     }
     stream.write_all(if separator == "[" { b"[]" } else { b"]" })

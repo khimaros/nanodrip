@@ -2,7 +2,16 @@
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
-from harness import CERT_A, CERT_B, CODE, NOW, Run, backfill_requests
+from harness import (
+    CERT_A,
+    CERT_B,
+    CODE,
+    NOW,
+    Run,
+    backfill_requests,
+    save_key,
+    saved_key,
+)
 from sensor import ADDRESS, Sensor, glucose_packet
 
 
@@ -13,7 +22,7 @@ def signer():
 
 def paired_key(tmp_path, signer):
     Run(Sensor(CODE, signer.public_key()), tmp_path, signer).connect()
-    return (tmp_path / "bond.key").read_text().strip()
+    return saved_key(tmp_path, ADDRESS)
 
 
 def test_first_pairing_yields_reading(tmp_path, signer):
@@ -30,9 +39,9 @@ def test_first_pairing_yields_reading(tmp_path, signer):
 
 def test_key_is_persisted_and_reused(tmp_path, signer):
     key = paired_key(tmp_path, signer)
-    assert len(bytes.fromhex(key)) == 16
+    assert len(key) == 16
     sensor = Sensor(CODE, bonded=True, glucose=99)
-    sensor.key = bytes.fromhex(key)
+    sensor.key = key
     run = Run(sensor, tmp_path).connect()
     assert [r["glucose"] for r in run.readings] == [99]
     assert run.bonds == 0
@@ -43,16 +52,16 @@ def test_wrong_code_gets_no_reading(tmp_path, signer):
     run = Run(Sensor("9191", signer.public_key()), tmp_path, signer).connect()
     assert run.readings == []
     assert run.errors
-    assert not (tmp_path / "bond.key").exists()
+    assert saved_key(tmp_path, ADDRESS) is None
 
 
 def test_stale_saved_key_is_cleared(tmp_path):
-    (tmp_path / "bond.key").write_text("00" * 16)
+    save_key(tmp_path, ADDRESS, bytes(16))
     sensor = Sensor(CODE, bonded=True)
     sensor.key = bytes(range(16))
     run = Run(sensor, tmp_path).connect()
     assert run.errors == ["rejected"]
-    assert not (tmp_path / "bond.key").exists()
+    assert saved_key(tmp_path, ADDRESS) is None
 
 
 @pytest.mark.parametrize("n", [0, 1, 2])
@@ -93,7 +102,7 @@ def test_error_codes_are_not_reported_as_glucose(tmp_path, signer):
 def test_backfill_recovers_missed_readings(tmp_path, signer):
     key = paired_key(tmp_path, signer)
     sensor = Sensor(CODE, bonded=True, clock=864000, age=30)
-    sensor.key = bytes.fromhex(key)
+    sensor.key = key
     sensor.history = [(863000, 101), (863300, 102), (863600, 103)]
     run = Run(sensor, tmp_path, last_seen=862900).connect()
     assert [(b["clock"], b["glucose"]) for b in run.backfill] == sensor.history
@@ -103,7 +112,7 @@ def test_backfill_recovers_missed_readings(tmp_path, signer):
 def test_first_reading_recovers_all_the_sensor_holds_a_day_at_a_time(tmp_path, signer):
     key = paired_key(tmp_path, signer)
     sensor = Sensor(CODE, bonded=True, clock=864000, age=30)
-    sensor.key = bytes.fromhex(key)
+    sensor.key = key
     sensor.history = [(700000, 97), (777000, 99), (780000, 101), (863000, 102)]
     run = Run(sensor, tmp_path).connect()
     assert sorted(b["glucose"] for b in run.backfill) == [97, 99, 101, 102]
@@ -114,11 +123,11 @@ def test_first_reading_recovers_all_the_sensor_holds_a_day_at_a_time(tmp_path, s
 def test_first_reading_stops_at_the_start_of_the_sensor_clock(tmp_path, signer):
     key = paired_key(tmp_path, signer)
     sensor = Sensor(CODE, bonded=True, clock=90000, age=0)
-    sensor.key = bytes.fromhex(key)
+    sensor.key = key
     Run(sensor, tmp_path).connect()
     assert backfill_requests(sensor) == [(3600, 90000)], "an empty chunk ends the walk"
     sensor = Sensor(CODE, bonded=True, clock=90000, age=0)
-    sensor.key = bytes.fromhex(key)
+    sensor.key = key
     sensor.history = [(1800, 100), (3000, 101), (4000, 102)]
     Run(sensor, tmp_path).connect()
     assert backfill_requests(sensor) == [(3600, 90000), (1, 3599)]
@@ -127,7 +136,7 @@ def test_first_reading_stops_at_the_start_of_the_sensor_clock(tmp_path, signer):
 def test_no_backfill_when_up_to_date(tmp_path, signer):
     key = paired_key(tmp_path, signer)
     sensor = Sensor(CODE, bonded=True, clock=864000, age=30)
-    sensor.key = bytes.fromhex(key)
+    sensor.key = key
     Run(sensor, tmp_path, last_seen=863970).connect()
     assert not any(c[1][0] == 0x59 for c in sensor.commands)
 

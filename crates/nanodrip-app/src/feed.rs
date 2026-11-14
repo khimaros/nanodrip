@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use nanodrip_core::{BackfillRecord, Reading};
 
+use crate::log::{Flash, Log};
 use crate::mqtt::{Connection, Message};
 use crate::settings::{MqttConfig, Settings};
 use crate::store::{hex_id, Entry, SensorId, SensorName, Store};
@@ -16,17 +17,54 @@ const MAX_PENDING: usize = 288;
 /// a wall clock before this has not been set yet.
 pub(crate) const MIN_VALID_UNIX: u64 = 1_600_000_000;
 
+#[derive(Default)]
+pub struct HistoryLog {
+    pub(crate) ring: Option<Log<Box<dyn Flash + Send>>>,
+    pub(crate) unsaved: Vec<Entry>,
+}
+
 /// state read by the web ui while the ble side keeps writing.
 #[derive(Default)]
 pub struct Shared {
     pub device: String,
     pub store: Mutex<Store>,
+    pub log: Mutex<HistoryLog>,
     pub tags: Mutex<Tags>,
+    pub history_epoch: AtomicUsize,
     pub pending: AtomicUsize,
     pub free_memory: AtomicUsize,
     pub free_internal: AtomicUsize,
     pub settings: Mutex<Settings>,
     pub last_error: Mutex<Option<&'static str>>,
+}
+
+impl Shared {
+    pub fn attach_log(&self, log: Log<Box<dyn Flash + Send>>) {
+        self.log.lock().unwrap().ring = Some(log);
+    }
+
+    /// writes readings recorded since the last save to the flash log.
+    pub fn save_history(&self) -> std::io::Result<()> {
+        let store = self.store.lock().unwrap();
+        let mut history = self.log.lock().unwrap();
+        if history.unsaved.is_empty() {
+            return Ok(());
+        }
+        let changes: Vec<Logged> = history
+            .unsaved
+            .drain(..)
+            .map(|entry| {
+                let info = store.info(&entry.sensor);
+                let (name, base) = info.map_or(([0; 8], 0), |info| (info.name, info.base));
+                Logged { entry, name, base }
+            })
+            .collect();
+        drop(store);
+        match history.ring.as_mut() {
+            Some(ring) => ring.save(changes),
+            None => Ok(()),
+        }
+    }
 }
 
 /// a reading the host has yet to save, with the sensor details stored with it.
@@ -40,10 +78,9 @@ pub struct Feed {
     shared: Arc<Shared>,
     queue: VecDeque<Message>,
     sensor: SensorId,
-    unsaved: Vec<Entry>,
     /// the sensor had nothing before this reading. kept in memory only, since
     /// finding out again after a reboot costs one empty request.
-    history_floor: Option<(SensorId, u32)>,
+    history_floor: Option<(SensorId, u32, usize)>,
 }
 
 impl Feed {
@@ -56,7 +93,6 @@ impl Feed {
             shared: Arc::new(shared),
             queue: VecDeque::new(),
             sensor: [0; 6],
-            unsaved: Vec::new(),
             history_floor: None,
         }
     }
@@ -65,15 +101,9 @@ impl Feed {
         self.shared.settings.lock().unwrap().mqtt.clone()
     }
 
-    /// everything recorded since the last call, for the host to save.
-    pub fn take_unsaved(&mut self) -> Vec<Logged> {
-        let store = self.shared.store.lock().unwrap();
-        let details = |entry: Entry| {
-            let info = store.info(&entry.sensor);
-            let (name, base) = info.map_or(([0; 8], 0), |info| (info.name, info.base));
-            Logged { entry, name, base }
-        };
-        self.unsaved.drain(..).map(details).collect()
+    /// writes readings recorded since the last call to the attached flash log.
+    pub fn save_history(&self) -> std::io::Result<()> {
+        self.shared.save_history()
     }
 
     pub fn shared(&self) -> Arc<Shared> {
@@ -97,13 +127,15 @@ impl Feed {
     /// the reading to look further back from, if that is still worth trying.
     pub fn oldest(&self) -> Option<u32> {
         let oldest = self.shared.store.lock().unwrap().oldest(&self.sensor);
-        oldest.filter(|clock| Some((self.sensor, *clock)) != self.history_floor)
+        let epoch = self.shared.history_epoch.load(Ordering::Relaxed);
+        oldest.filter(|clock| Some((self.sensor, *clock, epoch)) != self.history_floor)
     }
 
     /// records that the sensor holds nothing older than what is stored now.
     pub fn history_exhausted(&mut self) {
         let oldest = self.shared.store.lock().unwrap().oldest(&self.sensor);
-        self.history_floor = oldest.map(|clock| (self.sensor, clock));
+        let epoch = self.shared.history_epoch.load(Ordering::Relaxed);
+        self.history_floor = oldest.map(|clock| (self.sensor, clock, epoch));
     }
 
     fn time_of(&self, clock: u32) -> Option<u64> {
@@ -116,12 +148,30 @@ impl Feed {
     fn store(&mut self, entry: &Entry) -> bool {
         let added = self.shared.store.lock().unwrap().insert(entry);
         if added {
-            self.unsaved.push(entry.clone());
+            let mut history = self.shared.log.lock().unwrap();
+            if history.ring.is_some() {
+                history.unsaved.push(entry.clone());
+            }
         }
         added
     }
 
-    fn enqueue(&mut self, entry: &Entry, topic: &str, retain: bool) {
+    /// the topic of a sensor, or with `person` set, of whoever owns it, which
+    /// stays the same when they change sensors.
+    fn topic(&self, entry: &Entry, kind: &str, person: bool) -> String {
+        let device = &self.shared.device;
+        if !person {
+            return format!("nanodrip/{device}/{}/{kind}", hex_id(&entry.sensor));
+        }
+        let settings = self.shared.settings.lock().unwrap();
+        let people = &settings.people;
+        let name = people
+            .person(people.owner(&entry.sensor))
+            .map_or("", |p| &p.name);
+        format!("nanodrip/{device}/person/{name}/{kind}")
+    }
+
+    fn enqueue(&mut self, entry: &Entry, topic: String, retain: bool) {
         if self.mqtt_config().is_none() {
             return;
         }
@@ -129,12 +179,7 @@ impl Feed {
             self.queue.pop_front();
         }
         self.queue.push_back(Message {
-            topic: format!(
-                "nanodrip/{}/{}/{}",
-                self.shared.device,
-                hex_id(&entry.sensor),
-                topic
-            ),
+            topic,
             payload: entry.to_json(),
             retain,
         });
@@ -161,7 +206,10 @@ impl Feed {
             backfill: false,
         };
         if self.store(&entry) {
-            self.enqueue(&entry, "glucose", true);
+            for person in [false, true] {
+                let topic = self.topic(&entry, "glucose", person);
+                self.enqueue(&entry, topic, true);
+            }
         }
         entry
     }
@@ -177,7 +225,8 @@ impl Feed {
             backfill: true,
         };
         if self.store(&entry) {
-            self.enqueue(&entry, "backfill", false);
+            let topic = self.topic(&entry, "backfill", false);
+            self.enqueue(&entry, topic, false);
         }
         entry
     }

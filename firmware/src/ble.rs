@@ -1,4 +1,4 @@
-//! ble glue: finds the sensor, then runs a nanodrip-core session over gatt.
+//! ble glue: finds a paired sensor, then runs a nanodrip-core session over gatt.
 //! write pacing and subscription order follow xdrip, as sensors are picky.
 
 use std::collections::VecDeque;
@@ -17,12 +17,12 @@ use esp_idf_svc::sys::{
     esp_get_free_heap_size, esp_restart, esp_timer_get_time, heap_caps_get_free_size,
     heap_caps_get_largest_free_block, MALLOC_CAP_INTERNAL,
 };
-use nanodrip_app::{Feed, Log, SensorName, Settings};
+use nanodrip_app::{Feed, Pairing, People, SensorId, SensorName, Settings};
 use nanodrip_core::{Action, Channel, Session};
 use rand_core::OsRng;
 
 use crate::net::Network;
-use crate::persist::{LogFlash, Persist};
+use crate::persist::Persist;
 
 const SERVICE: BleUuid = uuid128!("f8083532-849e-531c-c594-30f1f86a4ea5");
 const CONTROL: BleUuid = uuid128!("f8083534-849e-531c-c594-30f1f86a4ea5");
@@ -42,8 +42,12 @@ const POLL: Duration = Duration::from_millis(250);
 const HANDSHAKE_IDLE: Duration = Duration::from_secs(15);
 /// silence after a reading means the sensor has nothing more to send.
 const DATA_IDLE: Duration = Duration::from_secs(3);
-/// the sensor stops advertising for a while once it has been served.
+/// a sensor stops advertising for a while once it has been served, so it is
+/// left alone while scans go on for anyone else's.
 const AFTER_SESSION: Duration = Duration::from_secs(60);
+/// a sensor that failed a waiting code is likely someone else's new one, so
+/// that code is not tried on it again for this long.
+const AFTER_REFUSAL: Duration = Duration::from_secs(900);
 const UNPAIRED_WAIT: Duration = Duration::from_secs(5);
 
 /// a session and a full walk back take a few minutes at most.
@@ -195,17 +199,37 @@ impl Link {
 }
 
 pub struct Radio {
-    pub ble: &'static mut BLEDevice,
-    pub feed: Feed,
-    pub persist: Persist,
-    pub log: Log<LogFlash>,
-    pub network: Network,
-    pub generation: u32,
-    pub saved: Settings,
-    pub sensor_address: [u8; 6],
+    ble: &'static mut BLEDevice,
+    feed: Feed,
+    persist: Persist,
+    network: Network,
+    saved: Settings,
+    /// the pairing and sensor of the session under way.
+    pairing: Option<(Pairing, SensorId)>,
+    rested: Vec<(SensorId, Instant)>,
+    refused: Vec<(SensorId, Pairing, Instant)>,
 }
 
 impl Radio {
+    pub fn new(
+        ble: &'static mut BLEDevice,
+        feed: Feed,
+        persist: Persist,
+        network: Network,
+        saved: Settings,
+    ) -> Self {
+        Self {
+            ble,
+            feed,
+            persist,
+            network,
+            saved,
+            pairing: None,
+            rested: Vec::new(),
+            refused: Vec::new(),
+        }
+    }
+
     fn configure(&mut self) {
         self.ble
             .security()
@@ -215,8 +239,7 @@ impl Radio {
 
     /// a failed save loses nothing for now: the sensor can backfill the gap.
     fn save_history(&mut self) {
-        let changes = self.feed.take_unsaved();
-        if let Err(error) = self.log.save(changes) {
+        if let Err(error) = self.feed.save_history() {
             log::error!("saving history failed: {error}");
         }
     }
@@ -231,23 +254,40 @@ impl Radio {
                 self.network
                     .select(settings.wifi_ssid.as_deref(), &settings.wifi_pass)?;
             }
+            self.forget_bonds(&settings);
             self.saved = settings.clone();
-        }
-        if settings.generation != self.generation {
-            self.generation = settings.generation;
-            self.persist.clear_key()?;
-            self.persist.clear_address()?;
-            self.ble.delete_all_bonds()?;
         }
         Ok(settings)
     }
 
-    async fn find_sensor(&mut self) -> Result<Option<(esp32_nimble::BLEAddress, SensorName)>> {
-        let known = self.persist.address();
+    /// drops the bonds of sensors no pairing holds any more, so pairing one
+    /// of them again starts clean.
+    fn forget_bonds(&self, settings: &Settings) {
+        let pairings = &settings.people.pairings;
+        let held = |sensor: SensorId| pairings.iter().any(|p| p.sensor == Some(sensor));
+        let Ok(bonded) = self.ble.bonded_addresses() else {
+            return;
+        };
+        for address in bonded.iter().filter(|a| !held(a.as_be_bytes())) {
+            if let Err(error) = self.ble.delete_bond(address) {
+                log::warn!("dropping a bond failed: {error:?}");
+            }
+        }
+    }
+
+    /// scans for any paired sensor that is not resting, or for a new sensor
+    /// while a code waits for one, with the pairing to try on it.
+    async fn find_sensor(
+        &mut self,
+        people: &People,
+    ) -> Result<Option<(esp32_nimble::BLEAddress, SensorName, Pairing)>> {
+        self.rested.retain(|(_, at)| at.elapsed() < AFTER_SESSION);
+        self.refused.retain(|(_, _, at)| at.elapsed() < AFTER_REFUSAL);
+        let (rested, refused) = (&self.rested, &self.refused);
         let mut scan = BLEScan::new();
         // nothing promises the controller clears its duplicate list between
-        // scans, and a sensor left on it is never reported. one sensor is all
-        // this looks for, so the extra reports cost little.
+        // scans, and a sensor left on it is never reported. a few sensors are
+        // all this looks for, so the extra reports cost little.
         let found = scan
             .active_scan(true)
             .filter_duplicates(false)
@@ -255,27 +295,49 @@ impl Radio {
             .window(SCAN_WINDOW_MS)
             .start(self.ble, SCAN_MS, |device, data| {
                 let address = device.addr();
-                let mut sensor_name = [0; 8];
+                let id = address.as_be_bytes();
+                if rested.iter().any(|(sensor, _)| *sensor == id) {
+                    return None;
+                }
                 let name = data.name();
+                let bound = people.pairings.iter().any(|p| p.sensor == Some(id));
+                let advertising = name.as_ref().is_some_and(|name| {
+                    NAME_PREFIXES.iter().any(|prefix| name.starts_with_str(prefix))
+                });
+                if !bound && !advertising {
+                    return None;
+                }
+                let tried = |p: &Pairing| refused.iter().any(|(s, held, _)| *s == id && held == p);
+                let pairing = people.pairing_for(&id, tried)?;
+                let mut sensor_name = [0; 8];
                 if let Some(name) = &name {
                     let size = name.len().min(sensor_name.len());
                     sensor_name[..size].copy_from_slice(&name.as_bytes()[..size]);
+                    if !bound {
+                        log::info!("advertising sensor: {name} at {address:?}");
+                    }
                 }
-                if known.is_some() {
-                    let matched = known == Some(address.as_be_bytes());
-                    return matched.then_some((address, sensor_name));
-                }
-                let name = name?;
-                let matched = NAME_PREFIXES
-                    .iter()
-                    .any(|prefix| name.starts_with_str(prefix));
-                if matched {
-                    log::info!("advertising sensor: {name} at {address:?}");
-                }
-                matched.then_some((address, sensor_name))
+                Some((address, sensor_name, people.pairings[pairing].clone()))
             })
             .await?;
         Ok(found)
+    }
+
+    /// how long nothing can be found: while every pairing has its sensor and
+    /// all of them rest, scanning would only slow the WiFi down.
+    fn idle(&self, people: &People) -> Duration {
+        let rest_of = |p: &Pairing| {
+            let rested = self.rested.iter().find(|(sensor, _)| p.sensor == Some(*sensor));
+            rested.map(|(_, at)| AFTER_SESSION.saturating_sub(at.elapsed()))
+        };
+        let rests: Option<Vec<Duration>> = people.pairings.iter().map(rest_of).collect();
+        rests.and_then(|rests| rests.into_iter().min()).unwrap_or(Duration::ZERO)
+    }
+
+    fn change_pairing(&self, change: impl FnOnce(&mut People, &Pairing, SensorId)) {
+        if let Some((pairing, sensor)) = &self.pairing {
+            change(&mut self.feed.shared().settings.lock().unwrap().people, pairing, *sensor);
+        }
     }
 
     /// handles one action, returning follow-up actions and whether to stop.
@@ -294,10 +356,11 @@ impl Radio {
                 return Ok((session.on_bonded(), false));
             }
             Action::SaveKey(key) => {
-                self.persist.set_key(&key)?;
-                self.persist.set_address(&self.sensor_address)?;
+                self.change_pairing(|people, pairing, sensor| people.bind(pairing, sensor, key))
             }
-            Action::ClearKey => self.persist.clear_key()?,
+            Action::ClearKey => {
+                self.change_pairing(|people, pairing, _| people.clear_key(pairing))
+            }
             Action::Reading(reading) => {
                 mark(&LAST_READING_SECONDS);
                 let entry = self.feed.record_reading(&reading, unix_now());
@@ -313,6 +376,11 @@ impl Radio {
             Action::Fail(error) => {
                 log::warn!("session failed: {}", error.name());
                 self.feed.set_error(Some(error.name()));
+                if let Some((pairing, sensor)) = self.pairing.clone() {
+                    if pairing.sensor.is_none() {
+                        self.refused.push((sensor, pairing, Instant::now()));
+                    }
+                }
             }
             Action::Disconnect => return Ok((Vec::new(), true)),
         }
@@ -364,7 +432,6 @@ impl Radio {
         address: &esp32_nimble::BLEAddress,
         session: &mut Session,
     ) -> Result<()> {
-        self.sensor_address = address.as_be_bytes();
         let mut client = self.ble.new_client();
         client.connect(address).await?;
         let (sender, events) = channel();
@@ -378,28 +445,38 @@ impl Radio {
 
     async fn cycle(&mut self) -> Result<Duration> {
         let settings = self.sync_settings()?;
-        let Some(mut config) = settings.config() else {
+        if !settings.paired() {
             // nothing to read yet, so pairing does not start out overdue
             mark(&LAST_READING_SECONDS);
             self.feed.set_error(Some("unpaired"));
             return Ok(UNPAIRED_WAIT);
+        }
+        let found = self.find_sensor(&settings.people).await?;
+        let Some((address, name, pairing)) = found else {
+            if self.rested.is_empty() {
+                self.feed.set_error(Some("not-found"));
+            }
+            return Ok(self.idle(&settings.people));
         };
-        config.saved_key = self.persist.key();
-        let Some((address, name)) = self.find_sensor().await? else {
-            self.feed.set_error(Some("not-found"));
-            return Ok(Duration::ZERO);
+        let Some(mut config) = settings.config(&pairing) else {
+            return Ok(UNPAIRED_WAIT);
         };
         log::info!("sensor found");
+        let sensor = address.as_be_bytes();
         self.feed.set_error(None);
-        self.feed.select_sensor(address.as_be_bytes(), name);
+        self.feed.select_sensor(sensor, name);
         config.last_seen = self.feed.last_seen();
         config.oldest = self.feed.oldest();
+        self.pairing = Some((pairing, sensor));
         let mut session = Session::new(config);
         if let Err(error) = self.exchange(&address, &mut session).await {
             log::warn!("session ended: {error}");
             self.feed.set_error(Some("ble"));
         }
-        Ok(AFTER_SESSION)
+        self.pairing = None;
+        self.rested.push((sensor, Instant::now()));
+        let people = self.feed.shared().settings.lock().unwrap().people.clone();
+        Ok(self.idle(&people))
     }
 
     /// internal RAM is reported apart, as PSRAM would hide it running out.

@@ -12,7 +12,7 @@ import time
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
-from harness import CODE, NOW, ROOT, Run, backfill_requests
+from harness import CODE, NOW, ROOT, Run, backfill_requests, saved_key, settings_file
 from sensor import ADDRESS, NAME, Sensor
 
 LOG_MAGIC = b"NDLG"
@@ -59,7 +59,7 @@ def first_session(tmp_path, signer, history, **sensor_args):
 
 def bonded_sensor(tmp_path, **sensor_args):
     sensor = Sensor(CODE, bonded=True, **sensor_args)
-    sensor.key = bytes.fromhex((tmp_path / "bond.key").read_text())
+    sensor.key = saved_key(tmp_path, sensor.address)
     return sensor
 
 
@@ -242,6 +242,7 @@ def test_page_fetches_only_new_readings(tmp_path):
     page = conn.getresponse().read().decode("ascii")
     run.close()
     assert "/api/readings?limit=" in page
+    assert "indexedDB.open" in page, "readings are kept between visits"
 
 
 def test_up_to_date_history_only_looks_further_back_after_restart(tmp_path, signer, history):
@@ -381,7 +382,7 @@ def test_sensors_taking_turns_do_not_waste_sectors(tmp_path, signer, history):
     for turn in range(40):
         address = ADDRESS if turn % 2 else OTHER_ADDRESS
         sensor = Sensor(CODE, signer.public_key(), clock=800000 + turn * 300, age=0, address=address)
-        (tmp_path / "bond.key").unlink(missing_ok=True)
+        settings_file(tmp_path).unlink(missing_ok=True)
         Run(sensor, tmp_path, signer, last_seen=800000 + turn * 300, args=args(history)).connect()
     used = sum(log.read_bytes()[at:at + 4] == LOG_MAGIC for at in range(0, 4096 * 64, 4096))
     assert used == 2

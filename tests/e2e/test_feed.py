@@ -10,7 +10,7 @@ from xml.etree.ElementTree import canonicalize
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
-from harness import CODE, NOW, Broker, Run
+from harness import CODE, NOW, Broker, Run, saved_key
 from sensor import Sensor
 
 SVG_NAMESPACE = "http://www.w3.org/2000/svg"
@@ -53,7 +53,7 @@ def web_json(run, target):
 def test_reading_is_published_retained(tmp_path, signer, broker):
     sensor = Sensor(CODE, signer.public_key(), glucose=143, age=30)
     Run(sensor, tmp_path, signer, args=mqtt_args(broker.port)).connect()
-    assert broker.messages == [(topic(sensor, "glucose"),
+    assert broker.per_sensor() == [(topic(sensor, "glucose"),
                                 {"sensor": sensor.address.hex(), "clock": 863970,
                                  "time": NOW - 30, "glucose": 143, "state": 6,
                                  "trend": 1.1, "backfill": False}, True)]
@@ -66,7 +66,7 @@ def test_each_sensor_has_its_own_topics(tmp_path, signer, broker):
     for name, sensor in (("first", first), ("second", second)):
         (tmp_path / name).mkdir()
         Run(sensor, tmp_path / name, signer, args=args).connect()
-    assert [(m[0], m[1]["glucose"]) for m in broker.messages] == [
+    assert [(m[0], m[1]["glucose"]) for m in broker.per_sensor()] == [
         (topic(first, "glucose"), 143), (topic(second, "glucose"), 98)]
 
 
@@ -79,13 +79,13 @@ def test_credentials_are_sent(tmp_path, signer, broker):
 def test_warmup_is_published_with_null_glucose(tmp_path, signer, broker):
     sensor = Sensor(CODE, signer.public_key(), state=2)
     Run(sensor, tmp_path, signer, args=mqtt_args(broker.port)).connect()
-    assert [m[1]["glucose"] for m in broker.messages] == [None]
+    assert [m[1]["glucose"] for m in broker.per_sensor()] == [None]
 
 
 def test_backfill_is_published_unretained(tmp_path, signer, broker):
     Run(Sensor(CODE, signer.public_key()), tmp_path, signer).connect()
     sensor = Sensor(CODE, bonded=True)
-    sensor.key = bytes.fromhex((tmp_path / "bond.key").read_text())
+    sensor.key = saved_key(tmp_path, sensor.address)
     sensor.history = [(863000, 101), (863300, 102)]
     Run(sensor, tmp_path, last_seen=862900, args=mqtt_args(broker.port)).connect()
     backfill = [m for m in broker.messages if m[0] == topic(sensor, "backfill")]
@@ -101,10 +101,10 @@ def test_broker_outage_delivers_after_recovery(tmp_path, signer):
     run = Run(Sensor(CODE, signer.public_key(), glucose=155), tmp_path, signer,
               args=[*mqtt_args(port), "--http", "127.0.0.1:0"]).session()
     assert run.errors == []
-    assert web_json(run, "/api/status")["mqtt_pending"] == 1
+    assert web_json(run, "/api/status")["mqtt_pending"] == 2, "the sensor's topic and the person's"
     broker = Broker(port)
     run.pump("flush")
-    assert [m[1]["glucose"] for m in broker.messages] == [155]
+    assert [m[1]["glucose"] for m in broker.per_sensor()] == [155]
     assert web_json(run, "/api/status")["mqtt_pending"] == 0
     run.close()
     broker.close()
@@ -125,7 +125,7 @@ def test_status_api(tmp_path, signer):
 def backfilled_run(tmp_path, signer):
     Run(Sensor(CODE, signer.public_key()), tmp_path, signer).connect()
     sensor = Sensor(CODE, bonded=True, glucose=110, clock=864000, age=30)
-    sensor.key = bytes.fromhex((tmp_path / "bond.key").read_text())
+    sensor.key = saved_key(tmp_path, sensor.address)
     sensor.history = [(863370, 104), (863070, 101), (863670, 107), (863970, 109)]
     return Run(sensor, tmp_path, last_seen=862900, args=["--http", "127.0.0.1:0"]).session()
 
@@ -199,6 +199,35 @@ def test_idle_connections_do_not_block_requests(tmp_path):
     for sock in idle:
         sock.close()
     run.close()
+
+
+@pytest.mark.parametrize("state", [1, 15, 24])
+def test_inactive_sensor_state_keeps_prior_reading(tmp_path, signer, state):
+    history = ["--history-dir", str(tmp_path / "history")]
+    Run(Sensor(CODE, signer.public_key(), glucose=114, clock=863700), tmp_path, signer,
+        args=history).connect()
+    sensor = Sensor(CODE, bonded=True, glucose=114, state=state, clock=864000)
+    sensor.key = saved_key(tmp_path, sensor.address)
+    run = Run(sensor, tmp_path, last_seen=863600, args=[*history, "--http", "127.0.0.1:0"]).session()
+    status = web_json(run, "/api/status")
+    rows = web_json(run, "/api/readings")
+    run.close()
+    assert status["latest"]["state"] == state and status["latest"]["glucose"] is None
+    assert [(r["glucose"], r["state"]) for r in rows] == [(114, 6), (None, state)]
+
+
+def test_index_shows_banner_for_inactive_sensor_states(tmp_path):
+    run = Run(Sensor(CODE), tmp_path, args=["--http", "127.0.0.1:0"])
+    page = web(run, "/")[2].decode("ascii")
+    run.close()
+    hero_end = page.index("</section>", page.index('<section id="hero">'))
+    controls = page.index('<div id="controls">')
+    banner = page.index('id="expired-banner"')
+    assert hero_end < banner < controls
+    for used in ('role="alert"', 'id="pair-expired"', "pair new sensor",
+                 "INACTIVE_STATES = [1, 15, 24]", "last reading ",
+                 "waiting for new sensor", "expired-note"):
+        assert used in page
 
 
 def test_web_errors(tmp_path):

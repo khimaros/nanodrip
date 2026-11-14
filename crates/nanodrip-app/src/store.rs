@@ -337,6 +337,22 @@ impl Store {
         self.sensors.iter().map(Self::summary).collect()
     }
 
+    /// drops every reading held for `ids`, reclaiming their memory at once.
+    pub fn remove_sensors(&mut self, ids: &[SensorId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut dropped = 0;
+        self.sensors.retain(|sensor| {
+            let keep = !ids.contains(&sensor.id);
+            if !keep {
+                dropped += sensor.count;
+            }
+            keep
+        });
+        self.len -= dropped;
+    }
+
     fn state_code(&mut self, state: u8) -> u16 {
         let known = self.states.iter().position(|seen| *seen == state);
         let code = known.unwrap_or_else(|| {
@@ -408,13 +424,13 @@ impl Store {
         }
     }
 
-    fn selected<'a>(&'a self, filter: Option<&'a SensorId>) -> impl Iterator<Item = &'a Sensor> {
+    fn selected<'a>(&'a self, filter: Option<&'a [SensorId]>) -> impl Iterator<Item = &'a Sensor> {
         let all = self.sensors.iter();
-        all.filter(move |sensor| filter.is_none_or(|id| sensor.id == *id))
+        all.filter(move |sensor| filter.is_none_or(|ids| ids.contains(&sensor.id)))
     }
 
-    pub fn latest(&self) -> Option<Entry> {
-        let newest = self.sensors.iter().filter_map(|sensor| {
+    pub fn latest(&self, filter: Option<&[SensorId]>) -> Option<Entry> {
+        let newest = self.selected(filter).filter_map(|sensor| {
             let (clock, cell) = sensor.iter_rev().next()?;
             Some((sensor.instant(clock), sensor, clock, cell))
         });
@@ -454,7 +470,7 @@ impl Store {
     }
 
     /// the timeline range covering the last `seconds` of readings.
-    pub fn recent_range(&self, seconds: u32, filter: Option<&SensorId>) -> (u64, u64) {
+    pub fn recent_range(&self, seconds: u32, filter: Option<&[SensorId]>) -> (u64, u64) {
         let newest = self.selected(filter).filter_map(|sensor| {
             let clock = sensor.last_clock()?;
             Some(sensor.instant(clock))
@@ -502,7 +518,7 @@ impl Store {
         &self,
         range: (u64, u64),
         target: (u16, u16),
-        filter: Option<&SensorId>,
+        filter: Option<&[SensorId]>,
     ) -> RangeTotals {
         let mut totals = RangeTotals::default();
         for sensor in self.selected(filter) {
@@ -512,7 +528,7 @@ impl Store {
     }
 
     /// where on the timeline the newest `limit` entries begin.
-    pub fn tail_start(&self, limit: usize, filter: Option<&SensorId>) -> u64 {
+    pub fn tail_start(&self, limit: usize, filter: Option<&[SensorId]>) -> u64 {
         if limit >= self.len {
             return 0;
         }
@@ -536,7 +552,7 @@ impl Store {
     /// so a reader can walk the history without holding the lock while it
     /// writes to a slow client. ties stay together, so the next page can begin
     /// just after the last instant returned.
-    pub fn page(&self, start: u64, count: usize, filter: Option<&SensorId>) -> Vec<Entry> {
+    pub fn page(&self, start: u64, count: usize, filter: Option<&[SensorId]>) -> Vec<Entry> {
         let mut page: Vec<Entry> = Vec::new();
         for sensor in self.selected(filter) {
             let first = start

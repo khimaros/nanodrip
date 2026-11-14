@@ -22,13 +22,30 @@ def backfill_requests(sensor):
     return [struct.unpack("<II", c[1][1:9]) for c in sensor.commands if c[1][0] == 0x59]
 
 
+def settings_file(tmp_path):
+    return tmp_path / "settings"
+
+
+def saved_key(tmp_path, address):
+    """the key the device saved for a sensor, read from its saved pairings."""
+    for line in settings_file(tmp_path).read_text().splitlines():
+        fields = line.split("\t")
+        if fields[0] == "pairing" and fields[3] == address.hex() and fields[4] != "-":
+            return bytes.fromhex(fields[4])
+    return None
+
+
+def save_key(tmp_path, address, key, code=CODE):
+    """leaves a pairing behind as if an earlier run had saved it."""
+    settings_file(tmp_path).write_text(f"person\tme\t-\t-\npairing\t0\t{code}\t{address.hex()}\t{key.hex()}\n")
+
+
 class Run:
     """one simulated ble connection, pumping both sides until they go quiet."""
 
     def __init__(self, sensor, tmp_path, signer=None, code=CODE, last_seen=None, args=(), now=NOW):
         self.sensor = sensor
-        self.key_file = tmp_path / "bond.key"
-        argv = [str(SIM), "--key-file", str(self.key_file), "--now", str(now)]
+        argv = [str(SIM), "--settings-file", str(settings_file(tmp_path)), "--now", str(now)]
         if code:
             argv += ["--code", code]
         if signer:
@@ -185,6 +202,10 @@ class Broker:
         if flags & 0x40:
             password, at = mqtt_string(body, at)
         self.logins.append((client_id, user, password))
+
+    def per_sensor(self):
+        """messages on sensor topics, leaving out the copies sent per person."""
+        return [m for m in self.messages if "/person/" not in m[0]]
 
     def close(self):
         self.listener.close()

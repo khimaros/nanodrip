@@ -44,7 +44,7 @@ def test_broker_can_be_set_from_the_web_ui(tmp_path, signer, broker):
                       "password": "s3cret"}) == 200
     assert status(run)["mqtt_broker"] == f"127.0.0.1:{broker.port}"
     run.session()
-    assert [m[1]["glucose"] for m in broker.messages] == [131]
+    assert [m[1]["glucose"] for m in broker.per_sensor()] == [131]
     assert broker.logins[0][1:] == (b"drip", b"s3cret")
     run.close()
 

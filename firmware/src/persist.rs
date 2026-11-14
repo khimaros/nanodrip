@@ -10,20 +10,25 @@ use esp_idf_svc::sys::{
     esp_partition_subtype_t, esp_partition_subtype_t_ESP_PARTITION_SUBTYPE_DATA_UNDEFINED,
     esp_partition_t, esp_partition_type_t_ESP_PARTITION_TYPE_DATA, esp_partition_write,
 };
-use nanodrip_app::{Flash, MqttConfig, Settings, SECTOR_SIZE};
+use nanodrip_app::{Flash, MqttConfig, Pairing, People, Settings, SECTOR_SIZE};
 
 const NAMESPACE: &str = "nanodrip";
 const MAX_BLOB: usize = 4096;
-const KEY_SIZE: usize = 16;
+/// a line per person and pairing, and one per sensor given to someone other
+/// than the first person: years of sensors fit.
+const MAX_PEOPLE_BLOB: usize = 16384;
+const PEOPLE: &str = "people";
+// the one pairing and range kept before there were people, read until people
+// are first saved.
 const CODE: &str = "code";
+const KEY: &str = "key";
+const ADDRESS: &str = "addr";
+const TARGET_RANGE: &str = "target";
 const PART_A: &str = "part_a";
 const PART_B: &str = "part_b";
 const PART_C: &str = "part_c";
-const KEY: &str = "key";
-const ADDRESS: &str = "addr";
 const WIFI_SSID: &str = "wifi_ssid";
 const WIFI_PASS: &str = "wifi_pass";
-const TARGET_RANGE: &str = "target";
 const MQTT_ADDRESS: &str = "mqtt_addr";
 const MQTT_USER: &str = "mqtt_user";
 const MQTT_PASS: &str = "mqtt_pass";
@@ -91,18 +96,42 @@ impl Persist {
         })
     }
 
-    fn blob(&self, name: &str) -> Vec<u8> {
-        let mut buffer = vec![0u8; MAX_BLOB];
+    fn sized_blob(&self, name: &str, size: usize) -> Vec<u8> {
+        let mut buffer = vec![0u8; size];
         match self.nvs.get_blob(name, &mut buffer) {
             Ok(Some(value)) => value.to_vec(),
             _ => Vec::new(),
         }
     }
 
+    fn blob(&self, name: &str) -> Vec<u8> {
+        self.sized_blob(name, MAX_BLOB)
+    }
+
     fn text(&self, name: &str) -> Option<String> {
         String::from_utf8(self.blob(name))
             .ok()
             .filter(|text| !text.is_empty())
+    }
+
+    /// people as saved, or the one pairing and range kept before there were
+    /// people, which become the first person's.
+    fn people(&self) -> People {
+        let saved = String::from_utf8(self.sized_blob(PEOPLE, MAX_PEOPLE_BLOB)).ok();
+        if let Some(text) = saved.filter(|text| !text.is_empty()) {
+            return People::decode(&text);
+        }
+        let mut people = People::default();
+        people.people[0].target_range = self.target_range();
+        if let Some(code) = self.text(CODE) {
+            people.pairings.push(Pairing {
+                person: 0,
+                code,
+                sensor: self.blob(ADDRESS).try_into().ok(),
+                key: self.blob(KEY).try_into().ok(),
+            });
+        }
+        people
     }
 
     /// the build time values in `defaults` apply until the web ui replaces them.
@@ -120,21 +149,19 @@ impl Persist {
             })
             .or(defaults.mqtt);
         Settings {
-            code: self.text(CODE),
+            people: self.people(),
             part_a: self.blob(PART_A),
             part_b: self.blob(PART_B),
             part_c: self.blob(PART_C),
             wifi_ssid,
             wifi_pass,
-            target_range: self.target_range(),
             mqtt,
-            ..Settings::default()
         }
     }
 
     pub fn save_settings(&mut self, settings: &Settings) -> Result<()> {
-        let code = settings.code.as_deref().unwrap_or("");
-        self.nvs.set_blob(CODE, code.as_bytes())?;
+        self.nvs
+            .set_blob(PEOPLE, settings.people.encode().as_bytes())?;
         self.nvs.set_blob(PART_A, &settings.part_a)?;
         self.nvs.set_blob(PART_B, &settings.part_b)?;
         self.nvs.set_blob(PART_C, &settings.part_c)?;
@@ -149,12 +176,6 @@ impl Persist {
         self.nvs.set_blob(MQTT_ADDRESS, address.as_bytes())?;
         self.nvs.set_blob(MQTT_USER, user.as_bytes())?;
         self.nvs.set_blob(MQTT_PASS, password.as_bytes())?;
-        if let Some((low, high)) = settings.target_range {
-            let [low_a, low_b] = low.to_le_bytes();
-            let [high_a, high_b] = high.to_le_bytes();
-            self.nvs
-                .set_blob(TARGET_RANGE, &[low_a, low_b, high_a, high_b])?;
-        }
         Ok(())
     }
 
@@ -166,32 +187,4 @@ impl Persist {
         ))
     }
 
-    pub fn key(&self) -> Option<[u8; KEY_SIZE]> {
-        self.blob(KEY).try_into().ok()
-    }
-
-    pub fn set_key(&mut self, key: &[u8; KEY_SIZE]) -> Result<()> {
-        self.nvs.set_blob(KEY, key)?;
-        Ok(())
-    }
-
-    pub fn clear_key(&mut self) -> Result<()> {
-        self.nvs.remove(KEY)?;
-        Ok(())
-    }
-
-    /// the sensor this device paired with, so old sensors nearby are ignored.
-    pub fn address(&self) -> Option<[u8; 6]> {
-        self.blob(ADDRESS).try_into().ok()
-    }
-
-    pub fn set_address(&mut self, address: &[u8; 6]) -> Result<()> {
-        self.nvs.set_blob(ADDRESS, address)?;
-        Ok(())
-    }
-
-    pub fn clear_address(&mut self) -> Result<()> {
-        self.nvs.remove(ADDRESS)?;
-        Ok(())
-    }
 }

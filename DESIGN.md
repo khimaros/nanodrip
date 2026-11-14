@@ -49,8 +49,9 @@ encrypts the link before using control because Android does that implicitly.
   never persists.
 - history is per sensor, keyed by BLE address, the only identity that is stable
   and unique; the advertised name is kept for display. each sensor has its own
-  clock, so readings share a timeline through wall clock time. pairing and
-  forgetting leave history alone, and pairing a sensor again continues it.
+  clock, so readings share a timeline through wall clock time. pairing leaves
+  history alone and forgetting keeps it unless asked to delete it, while
+  pairing a sensor again continues it.
 - all history stays in memory: three bytes per reading, in runs on the sensor's
   five minute grid. a reading off the grid starts a new run, so no clock is ever
   rounded. state values go through a table, as xDrip names values up to `0xC3`.
@@ -62,10 +63,29 @@ encrypts the link before using control because Android does that implicitly.
   evens out wear, and a damaged record loses only itself. NVS is not used here
   because its RAM use grows with partition size. a normal flash leaves `log`
   alone. the `nvs` partition must never move, because it holds the pairing.
-- at boot the log is read back into memory, so nothing but saving touches flash.
+- at boot the log is read back into memory, so only saving and explicit
+  history deletion touch the log partition.
   the store's capacity is what PSRAM holds, capped at what the log holds.
+- people own sensors, not readings: history stays per sensor and a person's
+  history is that of the sensors they own, so nothing in the log changed. a
+  sensor is owned by whoever paired it, and one nobody owns belongs to the first
+  person, which is how history from before people came to be theirs. people,
+  their ranges, pairings and owners are one NVS value, a line per fact, so they
+  change together. the codes, keys and sensor addresses that one pairing used to
+  keep in their own values are read until people are first saved.
+- a pairing is a code and, once a sensor accepts it, that sensor and its key. a
+  person keeps two, for the sensor worn and the next one warming up, and pairing
+  a third forgets the oldest, so changing sensors needs no clean up. a sensor
+  advertising nearby is tried with its own pairing, or with a code still waiting
+  for a sensor. a code that fails on a sensor is not tried there again for 15
+  minutes, as it is likely someone else's new sensor.
+- the radio serves whichever paired sensor it hears first, then leaves that one
+  alone for a minute, which is when it stops advertising, and goes on scanning
+  for the others. once every pairing has a sensor and all of them rest, it waits
+  instead, as scanning slows WiFi down.
 - tags are names on moments in wall clock time, not on readings or sensors, so
-  they outlast both. the `tags` partition is a ring of its own, holding adds and
+  they outlast both. each belongs to a person, kept in the byte after the
+  longest name, which was zero before, so older tags are the first person's. the `tags` partition is a ring of its own, holding adds and
   removals that are replayed at boot, with room for about 25,000 changes. unlike
   readings, a tag has no other copy, so it is written to flash by the web thread
   before the request succeeds rather than after the next session. suggestions are
@@ -88,6 +108,14 @@ encrypts the link before using control because Android does that implicitly.
   history once, then only the newest readings plus the last one it holds, and
   falls back to the whole history when that one does not line up (a backfill).
   refreshes never overlap, so a slow link cannot pile up downloads.
+- readings never change once stored, so the browser keeps them in IndexedDB and a
+  visit fetches only what is new. the cache is trusted only while the device's
+  count and newest reading match it; a backfill, a wiped or restored log, or
+  another device at the same address fetches the whole history again. tags are
+  not cached: they are small, and renaming or adding them later must show at once.
+  a first visit asks for two days, draws them, then fetches the rest. while the
+  board scans for the sensor, WiFi gets little of the shared radio: about 20
+  KB/s instead of 200, and the whole history takes over 10 s.
 - each read and write has a timeout, but a client trickling bytes would beat
   those, so a request has 5 s in all and a download 5 minutes.
 - the watchdog restarts the board when the radio loop stops for 10 minutes, or
@@ -98,7 +126,10 @@ encrypts the link before using control because Android does that implicitly.
 - MQTT uses a short connection per flush at QoS 1, and unconfirmed messages stay
   queued (up to one day). retained values live on `glucose` only. topics carry the
   sensor so two sensors cannot overwrite each other's retained value, at the cost
-  of a new topic per sensor. the payload names the sensor too.
+  of a new topic per sensor. the payload names the sensor too. live readings go
+  to the owner's topic as well, which outlives sensors but not a rename.
+- the page shows one person at a time and fetches only their readings and tags,
+  caching each person's readings apart.
 - the page keeps all readings in the browser and works out its statistics there,
   fetching again only when the count in `/api/status` changes, with one request
   at a time. tags work the same way through `tag_revision`. range changes need no request. the group chosen for targets lives in
@@ -108,14 +139,32 @@ encrypts the link before using control because Android does that implicitly.
   built from the user's own earlier days and shown as a spread. the score looks
   back only 3 days, because a week that is improving makes older days misleading,
   and only 12 hours ahead, past which the window is mostly a replayed day.
+- the next 30 minutes start at the newest reading with the last half hour's
+  slope, and the window around it is measured, not assumed: for each of five
+  speeds and each 10 minutes ahead, the page replays that line over the history
+  it holds and keeps the 10th, 50th and 90th percentile of what followed. a fixed
+  cone was wrong both ways: while moving 1 mg/dL per minute the line missed by 44
+  mg/dL at 30 minutes, and falls that level off pushed a symmetric cone to 0.
+  the reading at 30 minutes is not the one that matters on a rise, so the page
+  also gives the highest point within the 30 minutes (the lowest while falling),
+  measured the same way but grouped by the sensor's own rate, which leads the
+  fitted slope, and by whether a meal was tagged in the 2 hours before: fast rises
+  after a meal peaked 13 mg/dL above the current value in the middle, up to 40,
+  while fast rises without one were short bumps. a group with fewer than 20 past
+  moments falls back to speed alone.
+  nothing warns on the line crossing a target, as on this history that came true
+  for 1 in 4 highs and 1 in 15 lows. the walk nudge instead uses a meal tag and
+  the sensor's rate, which caught 8 of 10 highs after meals.
 - the page never loads anything from outside, so it works offline. source links
   are the only external addresses, and open only when followed. the logo and tab
   icon are copied into it from `assets/`, a test keeps them equal, and the icon is
   a bolder drawing because the logo's small drips blur at 16 px.
 - a watchdog restarts the board if the radio loop stops for 10 minutes, because
   some BLE calls can wait forever. readings are saved after each session.
-- settings changes bump `generation`. the BLE loop applies them between
-  connections, so the web server never touches radio state.
+- the BLE loop applies settings changes between connections, so the web server
+  never touches radio state. a key a session saves goes into the settings, and
+  reaches NVS with the next change check. bonds of sensors no pairing holds are
+  dropped, so pairing one again starts clean.
 - POST routes need an `x-nanodrip` header, which cross-origin pages cannot send
   without a preflight. this stops CSRF, it is not authentication.
 - certificates are not distributed with nanodrip. `tools/import_keys.py` reads
@@ -143,10 +192,12 @@ reports the link as unbonded, so certificates and bonding repeat each session.
 
 ## known limits
 
-- only one sensor is paired at a time. the API can filter by sensor, but nothing
-  yet groups sensors by person or reads several at once.
-- the page fetches all readings when the count changes, about 45 seconds per year
-  of history over WiFi, so long history will need a request for only what is new.
+- people can be added and renamed but not removed, as their tags and sensors
+  would need somewhere to go.
+- the device has one error for all sensors, so one person's sensor being away
+  can hide another's problem until the next session.
+- two sensors read at the same moment, or one sensor out of reach while another
+  is served, are untested on hardware: all of this runs against the emulator.
 - if the ring is ever full, a walk back into older history writes last and so
   overwrites the newest saved readings before the oldest.
 - a full `tags` ring overwrites the oldest changes, and until a reboot those tags

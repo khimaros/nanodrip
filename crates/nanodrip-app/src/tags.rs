@@ -5,6 +5,7 @@
 use std::io;
 
 use crate::log::{word, Flash, SECTOR_SIZE};
+use crate::people::PersonId;
 
 pub const MAX_NAME: usize = 32;
 const MAGIC: &[u8; 4] = b"NDTG";
@@ -13,6 +14,9 @@ const HEADER_SIZE: usize = 16;
 const RECORD_SIZE: usize = 40;
 const RECORDS_PER_SECTOR: usize = (SECTOR_SIZE - HEADER_SIZE) / RECORD_SIZE;
 const NAME_AT: usize = 6;
+/// the byte after the longest name, zero in records from before there were
+/// people, which gives those tags to the first person.
+const PERSON_AT: usize = NAME_AT + MAX_NAME;
 const ERASED: u8 = 0xFF;
 const CHECK_SEED: u8 = 0xA5;
 const OP_ADD: u8 = 1;
@@ -22,6 +26,7 @@ const OP_REMOVE: u8 = 2;
 pub struct Tag {
     pub time: u32,
     pub name: String,
+    pub person: PersonId,
 }
 
 /// trims and lowercases a name, so one tag cannot split by spelling.
@@ -58,6 +63,7 @@ fn encode_record(op: u8, tag: &Tag) -> [u8; RECORD_SIZE] {
     record[1] = name.len() as u8;
     record[2..NAME_AT].copy_from_slice(&tag.time.to_le_bytes());
     record[NAME_AT..NAME_AT + name.len()].copy_from_slice(name);
+    record[PERSON_AT] = tag.person;
     record[RECORD_SIZE - 1] = check(&record[..RECORD_SIZE - 1]);
     record
 }
@@ -74,6 +80,7 @@ fn decode_record(record: &[u8]) -> Option<(u8, Tag)> {
         Tag {
             time: word(record, 2),
             name,
+            person: record[PERSON_AT],
         },
     ))
 }
@@ -223,8 +230,8 @@ impl Tags {
         }
         if old.name != name {
             self.add(Tag {
-                time: old.time,
                 name,
+                ..old.clone()
             })?;
             self.remove(old)?;
         }

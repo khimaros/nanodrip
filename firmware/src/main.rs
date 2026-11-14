@@ -15,7 +15,7 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sntp::EspSntp;
 use esp_idf_svc::sys::{heap_caps_get_free_size, MALLOC_CAP_SPIRAM};
-use nanodrip_app::{serve, Feed, Log, MqttConfig, Settings, Store};
+use nanodrip_app::{serve, Feed, Flash, Log, MqttConfig, Settings, Store};
 
 use ble::Radio;
 use net::Network;
@@ -90,13 +90,14 @@ fn main() -> Result<()> {
 
     let feed = Feed::new(DEVICE);
     *feed.shared().settings.lock().unwrap() = saved.clone();
-    let mut log = Log::new(LogFlash::find(LOG_PARTITION)?);
+    let mut log = Log::new(Box::new(LogFlash::find(LOG_PARTITION)?) as Box<dyn Flash + Send>);
     let shared = feed.shared();
     let mut store = shared.store.lock().unwrap();
     set_capacity(&mut store, log.capacity());
     log.load(&mut store)?;
     log::info!("{} of {} readings", store.len(), store.capacity());
     drop(store);
+    shared.attach_log(log);
     let tag_flash = LogFlash::find(TAG_PARTITION)?;
     shared.tags.lock().unwrap().attach(Box::new(tag_flash))?;
 
@@ -107,15 +108,5 @@ fn main() -> Result<()> {
     log::info!("nanodrip started as {DEVICE}");
     ble::start_watchdog()?;
 
-    Radio {
-        ble: BLEDevice::take(),
-        feed,
-        persist,
-        log,
-        network,
-        generation: saved.generation,
-        saved,
-        sensor_address: [0; 6],
-    }
-    .run()
+    Radio::new(BLEDevice::take(), feed, persist, network, saved).run()
 }

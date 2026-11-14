@@ -13,7 +13,8 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nanodrip_app::{
-    serve, Feed, Flash, Log, MqttConfig, SensorId, SensorName, Settings, SECTOR_SIZE,
+    serve, Feed, Flash, Log, MqttConfig, Pairing, People, SensorId, SensorName, Settings,
+    SECTOR_SIZE,
 };
 use nanodrip_core::{Action, Channel, Session};
 use rand_core::OsRng;
@@ -21,7 +22,6 @@ use rand_core::OsRng;
 const DEFAULT_DEVICE: &str = "sim";
 const DEFAULT_LOG_SECTORS: u32 = 64;
 const DEFAULT_TAG_SECTORS: u32 = 4;
-const KEY_SIZE: usize = 16;
 const ERASED: u8 = 0xFF;
 
 /// flash emulated by a file, padded out so a shorter image can be used as one.
@@ -83,15 +83,28 @@ fn parse_args() -> HashMap<String, String> {
         .collect()
 }
 
-fn load_key(path: &str) -> Option<[u8; KEY_SIZE]> {
-    let text = fs::read_to_string(path).ok()?;
-    from_hex(text.trim()).try_into().ok()
+/// people saved by an earlier run, as the board keeps them in nvs, or else a
+/// first person paired with `--code`.
+fn initial_people(args: &HashMap<String, String>) -> People {
+    let saved = args
+        .get("settings-file")
+        .and_then(|path| fs::read_to_string(path).ok());
+    saved.map_or_else(
+        || {
+            let mut people = People::default();
+            if let Some(code) = args.get("code") {
+                people.pair(0, code);
+            }
+            people
+        },
+        |text| People::decode(&text),
+    )
 }
 
 fn initial_settings(args: &HashMap<String, String>) -> Settings {
     let part = |name: &str| args.get(name).map(|hex| from_hex(hex)).unwrap_or_default();
     Settings {
-        code: args.get("code").cloned(),
+        people: initial_people(args),
         part_a: part("part-a"),
         part_b: part("part-b"),
         part_c: part("part-c"),
@@ -116,25 +129,26 @@ fn build_feed(args: &HashMap<String, String>) -> Feed {
 }
 
 /// opens the log in `--history-dir` and loads what it holds into the feed.
-fn open_log(args: &HashMap<String, String>, feed: &Feed) -> Option<Log<FileFlash>> {
-    let dir = Path::new(args.get("history-dir")?);
+fn open_log(args: &HashMap<String, String>, feed: &Feed) {
+    let Some(dir) = args.get("history-dir").map(Path::new) else {
+        return;
+    };
     fs::create_dir_all(dir).expect("create history dir");
     let sectors = args
         .get("log-sectors")
         .map_or(DEFAULT_LOG_SECTORS, |v| v.parse().expect("log-sectors"));
     let flash = FileFlash::open(&dir.join("log.bin"), sectors).expect("open log");
-    let mut log = Log::new(flash);
+    let mut log = Log::new(Box::new(flash) as Box<dyn Flash + Send>);
     let shared = feed.shared();
     log.load(&mut shared.store.lock().unwrap())
         .expect("load log");
+    shared.attach_log(log);
     let sectors = args
         .get("tag-sectors")
         .map_or(DEFAULT_TAG_SECTORS, |v| v.parse().expect("tag-sectors"));
     let flash = FileFlash::open(&dir.join("tags.bin"), sectors).expect("open tags");
     let mut tags = shared.tags.lock().unwrap();
     tags.attach(Box::new(flash)).expect("load tags");
-    drop(tags);
-    Some(log)
 }
 
 fn parse_id(text: Option<&str>) -> SensorId {
@@ -170,19 +184,33 @@ fn channel_from(name: &str) -> Channel {
 struct Host {
     feed: Feed,
     session: Option<Session>,
-    generation: u32,
-    key_file: String,
-    log: Option<Log<FileFlash>>,
+    settings_file: Option<String>,
+    saved: People,
+    /// the pairing and sensor of the current session.
+    pairing: Option<(Pairing, SensorId)>,
+    /// sensors that refused a waiting pairing's code.
+    tried: Vec<(SensorId, Pairing)>,
     last_seen: Option<u32>,
     now: Option<u64>,
 }
 
 impl Host {
-    fn save_history(&mut self) {
-        let changes = self.feed.take_unsaved();
-        if let Some(log) = self.log.as_mut() {
-            log.save(changes).expect("write log");
+    fn with_people<T>(&self, change: impl FnOnce(&mut People) -> T) -> T {
+        change(&mut self.feed.shared().settings.lock().unwrap().people)
+    }
+
+    fn save_people(&mut self) {
+        let people = self.with_people(|people| people.clone());
+        if people != self.saved {
+            if let Some(path) = &self.settings_file {
+                fs::write(path, people.encode()).expect("write settings file");
+            }
+            self.saved = people;
         }
+    }
+
+    fn save_history(&mut self) {
+        self.feed.save_history().expect("write log");
     }
 
     fn now(&self) -> u64 {
@@ -199,9 +227,15 @@ impl Host {
             }
             Action::RequestBond => println!("bond"),
             Action::SaveKey(key) => {
-                fs::write(&self.key_file, to_hex(&key)).expect("write key file")
+                if let Some((pairing, sensor)) = self.pairing.clone() {
+                    self.with_people(|people| people.bind(&pairing, sensor, key));
+                }
             }
-            Action::ClearKey => self.clear_key(),
+            Action::ClearKey => {
+                if let Some((pairing, _)) = self.pairing.clone() {
+                    self.with_people(|people| people.clear_key(&pairing));
+                }
+            }
             Action::Reading(reading) => {
                 let now = self.now();
                 let entry = self.feed.record_reading(&reading, now);
@@ -216,32 +250,42 @@ impl Host {
         }
     }
 
-    fn clear_key(&self) {
-        let _ = fs::remove_file(&self.key_file);
-    }
-
-    fn report(&self, error: &'static str) {
+    /// a waiting pairing that fails on a sensor is not tried on it again, as
+    /// the sensor may be someone else's.
+    fn report(&mut self, error: &'static str) {
         self.feed.set_error(Some(error));
+        if let Some((pairing, sensor)) = self.pairing.clone() {
+            if pairing.sensor.is_none() {
+                self.tried.push((sensor, pairing));
+            }
+        }
         println!("fail {error}");
     }
 
-    /// starts a connection to a sensor from the current settings. a changed
-    /// pairing only needs a new key, as history is kept per sensor.
+    /// starts a connection to a sensor with the pairing that fits it.
     fn connect(&mut self, id: SensorId, name: SensorName) -> Vec<Action> {
         let settings = self.feed.shared().settings.lock().unwrap().clone();
-        if settings.generation != self.generation {
-            self.generation = settings.generation;
-            self.clear_key();
-            self.last_seen = None;
-        }
-        self.feed.select_sensor(id, name);
-        self.feed.set_error(None);
-        let Some(mut config) = settings.config() else {
-            self.session = None;
-            self.report("unpaired");
+        let people = &settings.people;
+        let tried = |p: &Pairing| self.tried.iter().any(|t| t.0 == id && t.1 == *p);
+        let pairing = people
+            .pairing_for(&id, tried)
+            .map(|at| people.pairings[at].clone());
+        self.pairing = None;
+        self.session = None;
+        let Some(pairing) = pairing else {
+            self.report(if settings.paired() {
+                "not-found"
+            } else {
+                "unpaired"
+            });
             return Vec::new();
         };
-        config.saved_key = load_key(&self.key_file);
+        self.feed.select_sensor(id, name);
+        self.feed.set_error(None);
+        let Some(mut config) = settings.config(&pairing) else {
+            return Vec::new();
+        };
+        self.pairing = Some((pairing, id));
         config.last_seen = self.last_seen.or(self.feed.last_seen());
         config.oldest = self.feed.oldest();
         let session = self.session.insert(Session::new(config));
@@ -281,13 +325,14 @@ fn start_web(args: &HashMap<String, String>, host: &Host) {
 fn main() {
     let args = parse_args();
     let feed = build_feed(&args);
-    let log = open_log(&args, &feed);
+    open_log(&args, &feed);
     let mut host = Host {
         feed,
         session: None,
-        generation: 0,
-        key_file: args["key-file"].clone(),
-        log,
+        saved: People::default(),
+        settings_file: args.get("settings-file").cloned(),
+        pairing: None,
+        tried: Vec::new(),
         last_seen: args.get("last-seen").map(|v| v.parse().expect("last-seen")),
         now: args.get("now").map(|v| v.parse().expect("now")),
     };
@@ -297,8 +342,11 @@ fn main() {
             host.apply(action);
         }
         host.save_history();
+        host.save_people();
         host.feed.flush();
         println!("ok");
         io::stdout().flush().expect("stdout");
     }
+    // changes made over http while no command came in
+    host.save_people();
 }

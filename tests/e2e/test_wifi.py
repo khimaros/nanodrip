@@ -5,7 +5,7 @@ import json
 import urllib.parse
 
 import pytest
-from harness import CODE, Run
+from harness import CODE, Run, save_key
 from sensor import Sensor
 
 HTTP = ["--http", "127.0.0.1:0"]
@@ -69,11 +69,10 @@ def test_invalid_network_is_refused(tmp_path, form):
 def test_changing_wifi_keeps_the_sensor(tmp_path):
     sensor = Sensor(CODE, bonded=True, glucose=120)
     sensor.key = bytes(range(16))
-    (tmp_path / "bond.key").write_text(sensor.key.hex())
+    save_key(tmp_path, sensor.address, sensor.key)
     run = Run(sensor, tmp_path, args=HTTP).session()
     assert post(run, {"ssid": "Flax", "password": "longenough"}) == 200
     run.session()
-    assert (tmp_path / "bond.key").exists()
     assert sensor.client == []
     assert status(run)["count"] == 1
     run.close()

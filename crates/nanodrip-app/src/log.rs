@@ -28,6 +28,21 @@ pub trait Flash {
     fn erase(&mut self, sector: u32) -> io::Result<()>;
 }
 
+impl Flash for Box<dyn Flash + Send> {
+    fn sectors(&self) -> u32 {
+        (**self).sectors()
+    }
+    fn read(&self, at: u32, data: &mut [u8]) -> io::Result<()> {
+        (**self).read(at, data)
+    }
+    fn write(&mut self, at: u32, data: &[u8]) -> io::Result<()> {
+        (**self).write(at, data)
+    }
+    fn erase(&mut self, sector: u32) -> io::Result<()> {
+        (**self).erase(sector)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Tag {
     id: SensorId,
@@ -230,6 +245,20 @@ impl<F: Flash> Log<F> {
             };
             self.append(tag, &change.entry)?;
         }
+        Ok(())
+    }
+
+    /// erases every sector held by `ids`, keeping remaining sensors' sectors intact.
+    pub fn erase_sensors(&mut self, ids: &[SensorId]) -> io::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        for (_, sector, tag) in self.scan()? {
+            if ids.contains(&tag.id) {
+                self.flash.erase(sector)?;
+            }
+        }
+        self.open.retain(|open| !ids.contains(&open.tag.id));
         Ok(())
     }
 }

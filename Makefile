@@ -12,6 +12,18 @@ ESP_PYTHON := $(shell mise where python)/bin
 ESP_LIBS := $(shell mise where conda:libxml2)/lib
 ESP_ENV := . ./$(ESP_EXPORT) && cd firmware && env -u VIRTUAL_ENV PATH="$(ESP_PYTHON):$$PATH" LD_LIBRARY_PATH="$(ESP_LIBS)" RUSTUP_TOOLCHAIN=esp
 
+# `make clean-build`: cargo's output for the host and the firmware, and the
+# test and lint caches, all made again offline
+CLEAN_BUILD := target firmware/target .pytest_cache .ruff_cache
+# `make clean-intermediates`: these cargo targets less the files at the top of
+# each release/ dir, where $(FIRMWARE) is for `make flash`. the next build
+# compiles every crate again
+CLEAN_INTERMEDIATES := target firmware/target
+# `make clean-deps`: the esp-idf checkout and its compilers, about 3.5 GB that
+# the next firmware build takes a long while to fetch again, and the venv uv
+# makes again from uv.lock. backups/ and dexcom.key are never removed.
+CLEAN_DEPS := firmware/.embuild .venv
+
 build:
 	cargo build --release
 .PHONY: build
@@ -48,8 +60,21 @@ precommit:
 	uv run --with ruff ruff check tests tools
 .PHONY: precommit
 
-# keeps firmware/.embuild, the esp-idf checkout, which takes long to fetch again.
-clean:
-	rm -rf target firmware/target .pytest_cache .ruff_cache
+clean-build:
+	rm -rf $(CLEAN_BUILD)
 	find tests tools -name __pycache__ -type d -prune -exec rm -rf {} +
+.PHONY: clean-build
+
+clean-intermediates:
+	for t in $(CLEAN_INTERMEDIATES); do [ ! -d $$t ] || { \
+		find $$t -regextype posix-extended ! -type d ! -name CACHEDIR.TAG \
+			\( -name '*.d' -o ! -regex "$$t/([^/]+/)?release/[^/]+" \) -delete && \
+		find $$t -mindepth 1 -type d -empty -delete; } || exit 1; done
+.PHONY: clean-intermediates
+
+clean-deps:
+	rm -rf $(CLEAN_DEPS)
+.PHONY: clean-deps
+
+clean: clean-build clean-deps
 .PHONY: clean

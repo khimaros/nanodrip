@@ -6,7 +6,7 @@ import urllib.parse
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
-from harness import CODE, Run
+from harness import CODE, Run, saved_key
 from sensor import Sensor
 
 HTTP = ["--http", "127.0.0.1:0"]
@@ -35,7 +35,7 @@ def set_target(run, low, high, guard=True):
 def run_with_history(tmp_path, signer, rows, **sensor_args):
     Run(Sensor(CODE, signer.public_key()), tmp_path, signer).connect()
     sensor = Sensor(CODE, bonded=True, clock=CLOCK, age=0, **sensor_args)
-    sensor.key = bytes.fromhex((tmp_path / "bond.key").read_text())
+    sensor.key = saved_key(tmp_path, sensor.address)
     sensor.history = rows
     return Run(sensor, tmp_path, last_seen=1, args=HTTP).session()
 

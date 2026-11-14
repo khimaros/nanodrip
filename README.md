@@ -56,10 +56,29 @@ setup QR code and stores them on the device:
 
     HOST=<device address> make import-keys
 
-then open the web UI, expand "sensor pairing" and enter the code printed on the
-sensor applicator.
+then open the web UI, expand "people and sensors" and enter the code printed on
+the sensor applicator under the person who wears it.
 
 remove the Dexcom app (or any other collector) from the sensor first.
+
+## people
+
+one board reads several people's sensors. "people and sensors" adds people and
+renames them, and each person has their own sensors, tags and target range. a
+board starts with one person, called "me", who keeps any history from before
+there were people. names are up to 24 bytes and cannot use `/`, `+` or `#`.
+
+each person keeps up to two sensors paired: the one worn and the next one while
+it warms up. pairing a third forgets the oldest. a sensor's history stays with
+the person who paired it; forgetting a paired sensor asks whether to keep or
+delete its history on the device. a new
+sensor is tried with each code that is waiting for one, so two people can pair at
+the same time.
+
+the page shows one person at a time, with a button per person and their latest
+value at the top. the choice is remembered per browser. when a sensor reports
+`expired`, `ended` or `stopped`, its person button is highlighted and the page
+shows a banner to pair a replacement, softening once a new code is waiting.
 
 ## MQTT
 
@@ -72,10 +91,12 @@ published at QoS 1 as JSON. values wait in memory while the broker is away.
 | --- | --- | --- |
 | `nanodrip/<device>/<sensor>/glucose` | yes | each live reading |
 | `nanodrip/<device>/<sensor>/backfill` | no | readings recovered after a gap |
+| `nanodrip/<device>/person/<name>/glucose` | yes | each live reading, by who wears the sensor |
 
-`<sensor>` changes with each new sensor, so subscribe to
-`nanodrip/<device>/+/glucose` to keep following along. the last value of a
-finished sensor stays retained on the broker until it is cleared.
+`<sensor>` changes with each new sensor, so follow a person's topic instead, or
+subscribe to `nanodrip/<device>/+/glucose`. the last value of a finished sensor
+stays retained on the broker until it is cleared, and so does a person's after a
+rename.
 
     {"sensor":"db5e369f16c2","clock":863970,"time":1799999970,"glucose":143,"state":6,"trend":1.1,"backfill":false}
 
@@ -89,7 +110,7 @@ is mg/dL per minute.
 | path | content |
 | --- | --- |
 | `/` | latest value, chart, statistics, targets, readings table, settings |
-| `/api/status` | device state and known sensors, without any secrets |
+| `/api/status` | device state, people and known sensors, without any secrets |
 | `/api/summary?hours=N` | mean, and seconds above, below and within the target range |
 | `/api/summary?since=T&until=T` | the same between two Unix times |
 | `/api/summary?from=C&to=C` | the same between two clock values of the latest sensor |
@@ -97,10 +118,18 @@ is mg/dL per minute.
 | `/api/tags` | tags, oldest first |
 | `POST /api/tag` | add `time` and `name`, or rename with `old` as well |
 | `POST /api/tag/remove` | remove `time` and `name` |
+| `POST /api/person` | add `name`, or rename with `id` as well |
+| `POST /api/pair` | pair `code` for `person` |
+| `POST /api/forget` | forget the pairing `pairing`, or all of `person`'s; `history=delete` drops their readings |
+| `POST /api/assign` | give the history of `sensor` to `person` |
+| `POST /api/target` | set `low` and `high` for `person` |
 
-`/api/summary` and `/api/readings` take `sensor=<id>` to show one sensor. POST
-routes need an `x-nanodrip` header, and `time` is in Unix seconds. at most two
-`/api/readings` downloads run at once; another gets a 503 and can try again.
+`/api/summary` and `/api/readings` take `sensor=<id>` to show one sensor, or
+`person=<id>` to show one person's sensors, and `/api/summary` then uses that
+person's range. `/api/tags` takes `person=<id>` too. POST routes need an
+`x-nanodrip` header, `time` is in Unix seconds, and `person` is the first person
+when left out. at most two `/api/readings` downloads run at once; another gets a
+503 and can try again.
 
 click or tap the chart to tag that moment, or press "+" to choose a date and time,
 which starts at now. tags you have used are suggested, most used first, and typing
@@ -108,8 +137,9 @@ filters them. a tag shows as a dot on the line, named when there is room, and
 hovering near one shows it beside the reading. clicking the dot renames or removes
 it. the readings table gives tags their own row, one row per exact time, among the
 newest 50 readings. names are lowercase, up to 32 bytes, and times are whole minutes.
-tags live on the device, so every browser sees the same ones, and they survive
-reboots, flashing and changing sensors.
+tags belong to the person shown when they were added. they live on the device, so
+every browser sees the same ones, and they survive reboots, flashing and changing
+sensors.
 
 the statistics follow the selected window, which is one of the range buttons,
 including "max" for everything held, or a span picked on the chart: ctrl+drag with
@@ -122,9 +152,21 @@ left out.
 "today" shows the day so far against your range, beside the same time on earlier
 days. a second chart draws today over the middle half of your last full days, and
 says where the day ends if the rest goes like one of them: a typical day, not a
-forecast. with a reading from the last 15 minutes, a straight line through the last
-half hour shows the next 30 minutes, and no further. a day counts as full with 70%
-of its readings.
+forecast. a day counts as full with 70% of its readings.
+
+with a reading from the last 15 minutes, the next 30 minutes and no further are
+shown under the value, on the main chart and in "today", as a likely window: where
+8 in 10 readings landed on your own history when glucose was moving at the same
+speed. falls usually level off, so their window leans upward. the text under the
+value and the bar on the chart give the highest point of those 30 minutes, or the
+lowest while falling, with its likely range and when it tends to come; moments
+after a meal tag are measured apart from others. while rising 1
+mg/dL per minute or faster within 2 hours of a tag, the page suggests a short walk.
+any tag counts as a meal except ones naming a walk or nursing.
+
+the browser keeps readings between visits, so after the first visit the page
+opens at once and fetches only what is new. a first visit shows the last two days
+while the rest of the history loads.
 
 "trend" scores the 24 hours before each moment in the window, as the glycemia risk
 index (GRI) or time in range, remembered per browser. when the window ends now, it
@@ -136,8 +178,8 @@ diabetes, and it is not defined for pregnancy.
 diabetes, type 1 or 2, older or high risk, and pregnancy. each figure links to a
 summary of its source. "met" and "not met" are used only for published targets;
 typical values and suggestions say how the reading compares instead. the group is
-remembered per browser. "my own range" uses the range set under "target range",
-which defaults to 63 to 140 mg/dL. none of this is medical advice.
+remembered per browser. "my own range" uses the person's range set under "target
+range", which defaults to 63 to 140 mg/dL. none of this is medical advice.
 
 history is kept per sensor and saved to flash after every session, so it
 survives reboots, normal flashing and pairing a new sensor. the log holds about
@@ -147,9 +189,10 @@ it. missing readings are recovered automatically from the sensor, a day at a
 time, going back as far as it will answer. Dexcom documents 24 hours, but a Stelo
 has returned more than twice that.
 
-a paired board that gets no reading for 30 minutes restarts itself, as a reboot
-has found a sensor that scanning had stopped seeing. while the sensor is out of
-range, expect a short restart every 30 minutes; nothing is lost.
+a paired board that gets no reading from any sensor for 30 minutes restarts
+itself, as a reboot has found a sensor that scanning had stopped seeing. while
+every sensor is out of range, expect a short restart every 30 minutes; nothing is
+lost.
 
 to keep a copy, save `/api/readings`. `tools/restore_history.py` turns that file
 into an image for the `log` partition at `0x400000`.
@@ -165,7 +208,10 @@ in flash.
 
     make test-e2e    # Python tests against an emulated sensor and broker
     make precommit   # formatting and lints
-    make clean       # remove build outputs and test caches
+    make clean-build # remove build outputs and test caches
+    make clean-intermediates # remove cargo output but the release binaries and firmware
+    make clean-deps  # remove the esp-idf checkout (slow to fetch again) and the venv
+    make clean       # both
 
 ## license
 

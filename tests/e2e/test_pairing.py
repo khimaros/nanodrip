@@ -12,7 +12,7 @@ import urllib.parse
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from harness import CERT_A, CERT_B, CODE, ROOT, Run
+from harness import CERT_A, CERT_B, CODE, ROOT, Run, saved_key
 from sensor import Sensor
 
 HTTP = ["--http", "127.0.0.1:0"]
@@ -176,7 +176,7 @@ def test_changes_need_the_csrf_header(tmp_path, target):
 def test_new_code_replaces_key_and_keeps_history(tmp_path, signer):
     old = Sensor(CODE, signer.public_key(), glucose=140)
     run = web_paired_run(tmp_path, old, signer).session()
-    assert (tmp_path / "bond.key").exists()
+    assert saved_key(tmp_path, old.address)
     assert request(run, "POST", "/api/pair", {"code": "5150"})[0] == 200
     new = Sensor("5150", signer.public_key(), glucose=95, clock=7200, age=10,
                  address=bytes.fromhex("c0ffee000002"))
@@ -195,5 +195,5 @@ def test_forget_returns_to_unpaired(tmp_path, signer):
     assert status(run)["paired"] is False
     run.pump("connected")
     assert run.errors == ["unpaired"]
-    assert not (tmp_path / "bond.key").exists()
     run.close()
+    assert saved_key(tmp_path, run.sensor.address) is None
