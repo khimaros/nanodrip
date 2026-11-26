@@ -28,6 +28,7 @@ const ERASED: u8 = 0xFF;
 struct FileFlash {
     file: File,
     sectors: u32,
+    fail_writes: bool,
 }
 
 impl FileFlash {
@@ -41,7 +42,11 @@ impl FileFlash {
         let size = sectors as usize * SECTOR_SIZE;
         let held = file.seek(SeekFrom::End(0))? as usize;
         file.write_all(&vec![ERASED; size.saturating_sub(held)])?;
-        Ok(Self { file, sectors })
+        Ok(Self {
+            file,
+            sectors,
+            fail_writes: false,
+        })
     }
 }
 
@@ -55,10 +60,16 @@ impl Flash for FileFlash {
     }
 
     fn write(&mut self, at: u32, data: &[u8]) -> io::Result<()> {
+        if self.fail_writes {
+            return Err(io::Error::other("simulated write failure"));
+        }
         self.file.write_all_at(data, u64::from(at))
     }
 
     fn erase(&mut self, sector: u32) -> io::Result<()> {
+        if self.fail_writes {
+            return Err(io::Error::other("simulated erase failure"));
+        }
         let at = u64::from(sector) * SECTOR_SIZE as u64;
         self.file.write_all_at(&[ERASED; SECTOR_SIZE], at)
     }
@@ -146,7 +157,8 @@ fn open_log(args: &HashMap<String, String>, feed: &Feed) {
     let sectors = args
         .get("tag-sectors")
         .map_or(DEFAULT_TAG_SECTORS, |v| v.parse().expect("tag-sectors"));
-    let flash = FileFlash::open(&dir.join("tags.bin"), sectors).expect("open tags");
+    let mut flash = FileFlash::open(&dir.join("tags.bin"), sectors).expect("open tags");
+    flash.fail_writes = args.get("tags-fail-write").is_some_and(|v| v == "true");
     let mut tags = shared.tags.lock().unwrap();
     tags.attach(Box::new(flash)).expect("load tags");
 }

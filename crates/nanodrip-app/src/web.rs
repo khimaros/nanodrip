@@ -11,9 +11,11 @@ use crate::feed::{Shared, MIN_VALID_UNIX};
 use crate::people::{sensor_from_hex, People, PersonId};
 use crate::settings::Settings;
 use crate::store::{hex_id, name_text, Entry, SensorId, Store};
-use crate::tags::{clean_name, Tag};
+use crate::tags::{clean_name, Kind, Tag};
 
 const INDEX: &str = include_str!("index.html");
+const INDEX_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
+const INDEX_ETAG: &str = include_str!(concat!(env!("OUT_DIR"), "/index.etag"));
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// the timeouts above bound one read or write, so a client trickling bytes
@@ -45,7 +47,11 @@ const TEXT: &str = "text/plain";
 
 enum Body {
     Text(String),
-    Static(&'static str),
+    /// the page itself, gzipped when accepted and validated by etag.
+    Page {
+        gzip: bool,
+        not_modified: bool,
+    },
     /// written as it is read: years of history do not fit in memory as json.
     Readings(usize, Option<Vec<SensorId>>),
     Tags(Option<PersonId>),
@@ -314,24 +320,52 @@ fn person_field(body: &str, shared: &Shared) -> Option<PersonId> {
         .then_some(person)
 }
 
-fn tag_field(body: &str, name: &str, person: PersonId) -> Option<Tag> {
-    let time: u32 = form_value(body, "time").parse().ok()?;
-    let name = clean_name(&form_value(body, name))?;
-    (u64::from(time) >= MIN_VALID_UNIX).then_some(Tag { time, name, person })
+/// none when a field is left out, and nothing at all when it does not parse.
+fn optional_field<T: std::str::FromStr>(body: &str, field: &str) -> Option<Option<T>> {
+    match form_value(body, field).as_str() {
+        "" => Some(None),
+        text => text.parse().ok().map(Some),
+    }
 }
 
-/// `old` turns adding into renaming, as one change to the log.
+/// a tag from the form's time, kind and value, and the given name and end
+/// fields. an end, when there is one, must come after the time, and a tag
+/// that is not a note may leave its name to its kind.
+fn tag_field(body: &str, name: &str, end: &str, person: PersonId) -> Option<Tag> {
+    let time: u32 = form_value(body, "time").parse().ok()?;
+    let kind = match form_value(body, "kind").as_str() {
+        "" => Kind::Note,
+        text => Kind::named(text)?,
+    };
+    let name = match form_value(body, name) {
+        text if text.trim().is_empty() && kind != Kind::Note => kind.name().to_string(),
+        text => clean_name(&text)?,
+    };
+    let end: Option<u32> = optional_field(body, end)?;
+    let tag = Tag {
+        time,
+        name,
+        person,
+        end,
+        kind,
+        value: optional_field(body, "value")?,
+    };
+    let ordered = end.is_none_or(|end| end > time);
+    (u64::from(time) >= MIN_VALID_UNIX && ordered && tag.valid()).then_some(tag)
+}
+
+/// `old` and `old_end` turn adding into changing a tag, as one change to the log.
 fn post_tag(body: &str, shared: &Shared) -> Response {
     let person = person_field(body, shared);
-    let Some(tag) = person.and_then(|person| tag_field(body, "name", person)) else {
+    let Some(tag) = person.and_then(|person| tag_field(body, "name", "end", person)) else {
         return applied(false);
     };
     let mut tags = shared.tags.lock().unwrap();
     tag_result(if form_value(body, "old").is_empty() {
         tags.add(tag).map(|_| true)
     } else {
-        match tag_field(body, "old", tag.person) {
-            Some(old) => tags.rename(&old, tag.name),
+        match tag_field(body, "old", "old_end", tag.person) {
+            Some(old) => tags.change(&old, tag.name, tag.end),
             None => Ok(false),
         }
     })
@@ -339,7 +373,7 @@ fn post_tag(body: &str, shared: &Shared) -> Response {
 
 fn post_tag_removal(body: &str, shared: &Shared) -> Response {
     let person = person_field(body, shared);
-    let Some(tag) = person.and_then(|person| tag_field(body, "name", person)) else {
+    let Some(tag) = person.and_then(|person| tag_field(body, "name", "end", person)) else {
         return applied(false);
     };
     tag_result(shared.tags.lock().unwrap().remove(&tag))
@@ -492,7 +526,13 @@ fn route(request: &Request, shared: &Shared) -> Response {
         "/" => Response {
             status: "200 OK",
             content_type: HTML,
-            body: Body::Static(INDEX),
+            body: Body::Page {
+                gzip: request.accepts_gzip,
+                not_modified: request
+                    .if_none_match
+                    .as_deref()
+                    .is_some_and(|header| etag_matches(header, INDEX_ETAG)),
+            },
         },
         "/api/status" => json(Body::Text(status_json(shared))),
         "/api/summary" => json(Body::Text(summary_json(shared, query))),
@@ -509,6 +549,8 @@ struct Request {
     method: String,
     target: String,
     guarded: bool,
+    accepts_gzip: bool,
+    if_none_match: Option<String>,
     body: String,
 }
 
@@ -518,14 +560,24 @@ fn head_end(data: &[u8]) -> Option<usize> {
         .map(|at| at + HEAD_END.len())
 }
 
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
 fn content_length(head: &str) -> usize {
-    head.lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            let matches = name.eq_ignore_ascii_case("content-length");
-            matches.then(|| value.trim().parse().ok())?
-        })
+    header_value(head, "content-length")
+        .and_then(|value| value.parse().ok())
         .unwrap_or(0)
+}
+
+fn etag_matches(header: &str, etag: &str) -> bool {
+    header.split(',').any(|part| {
+        let token = part.trim().trim_start_matches("W/");
+        token == "*" || token == etag
+    })
 }
 
 fn parse_request(data: &[u8], end: usize) -> Option<Request> {
@@ -535,10 +587,15 @@ fn parse_request(data: &[u8], end: usize) -> Option<Request> {
     let guarded = head
         .lines()
         .any(|line| line.to_ascii_lowercase().starts_with(GUARD_HEADER));
+    let accepts_gzip = header_value(head, "accept-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("gzip"));
+    let if_none_match = header_value(head, "if-none-match").map(str::to_string);
     Some(Request {
         method: parts.next()?.to_string(),
         target: parts.next()?.to_string(),
         guarded,
+        accepts_gzip,
+        if_none_match,
         body,
     })
 }
@@ -595,7 +652,7 @@ fn handle(mut stream: TcpStream, shared: &Shared, downloads: &AtomicUsize) -> st
     let (status, content_type) = (response.status, response.content_type);
     match response.body {
         Body::Text(body) => write_body(&mut stream, status, content_type, &body),
-        Body::Static(body) => write_body(&mut stream, status, content_type, body),
+        Body::Page { gzip, not_modified } => write_page(&mut stream, gzip, not_modified),
         Body::Readings(limit, filter) => {
             write_open_head(&mut stream, status, content_type)?;
             stream_readings(&mut stream, shared, limit, filter.as_deref())
@@ -617,6 +674,27 @@ fn write_open_head(
         stream,
         "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\nconnection: close\r\n\r\n"
     )
+}
+
+fn write_page(stream: &mut TcpStream, gzip: bool, not_modified: bool) -> std::io::Result<()> {
+    if not_modified {
+        return write!(
+            stream,
+            "HTTP/1.1 304 Not Modified\r\netag: {INDEX_ETAG}\r\ncache-control: no-cache\r\nvary: accept-encoding\r\nconnection: close\r\n\r\n"
+        );
+    }
+    let body = if gzip { INDEX_GZ } else { INDEX.as_bytes() };
+    let encoding = if gzip {
+        "content-encoding: gzip\r\n"
+    } else {
+        ""
+    };
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\ncontent-type: {HTML}\r\n{encoding}etag: {INDEX_ETAG}\r\ncache-control: no-cache\r\nvary: accept-encoding\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)
 }
 
 fn write_body(
@@ -688,9 +766,13 @@ fn stream_tags(
             .filter(|tag| person.is_none_or(|p| tag.person == p))
         {
             let name = json_string(&tag.name);
+            let or_null = |n: Option<u32>| n.map_or("null".to_string(), |n| n.to_string());
+            let (end, value) = (or_null(tag.end), or_null(tag.value.map(u32::from)));
             chunk.push_str(&format!(
-                r#"{separator}{{"time":{},"name":{name},"person":{}}}"#,
-                tag.time, tag.person
+                r#"{separator}{{"time":{},"end":{end},"kind":"{}","value":{value},"name":{name},"person":{}}}"#,
+                tag.time,
+                tag.kind.name(),
+                tag.person
             ));
             separator = ",";
         }

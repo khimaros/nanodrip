@@ -18,6 +18,10 @@ the emulator in `tests/e2e/sensor.py` is written independently, including its
 own P-256 arithmetic, so a misreading of the protocol in one implementation
 shows up as a disagreement.
 
+the page's forecasting is tested the same way: `tests/e2e/page.mjs` runs the
+script of the page the simulator serves in Node, with every browser object
+stubbed, and `test_forecast.py` checks it against a ridge fit written in Python.
+
 ## session flow
 
 `Session` consumes notifications and returns `Action`s. the order follows xDrip
@@ -86,11 +90,53 @@ encrypts the link before using control because Android does that implicitly.
 - tags are names on moments in wall clock time, not on readings or sensors, so
   they outlast both. each belongs to a person, kept in the byte after the
   longest name, which was zero before, so older tags are the first person's. the `tags` partition is a ring of its own, holding adds and
-  removals that are replayed at boot, with room for about 25,000 changes. unlike
+  removals that are replayed at boot, with room for about 21,000 changes. unlike
   readings, a tag has no other copy, so it is written to flash by the web thread
   before the request succeeds rather than after the next session. suggestions are
   worked out in the browser from the tags themselves. times are whole minutes, so
   tags in one minute are at the same time and share a table row.
+- a tag has a kind: a note, a stretch marked unreliable, or a meter reading with
+  its mg/dL, and any tag may have an end. each sector header names its record
+  layout: version 1 records are 40 bytes and read as notes without an end, and
+  new changes go to version 2 sectors of 48 bytes, laid out as op, name size,
+  start, end (zero for none), name, person, kind and a 16 bit value. so the
+  first change after the upgrade starts a new sector rather than mixing layouts.
+  a tag is found by every field, so changing a stretch's start or a meter value
+  removes the tag and adds another, and changing a name or an end adds the new
+  one before removing the old, so a restart between them cannot lose it. the
+  kinds are fixed because the page acts on them: an unreliable stretch must
+  have an end and leaves its readings out, and only notes count as meals. free
+  text such as "blood=106" would need parsing and could not be checked.
+- what is left out is decided in the browser, per browser, so a choice never
+  changes the device's history or MQTT. a reading is left out when it falls in a
+  stretch marked unreliable, or when its sensor's own clock is under a day, as
+  two of the three sensors on record jumped 20 to 30 mg/dL every 5 minutes on
+  their first day, and the third did not. `/api/summary` counts everything.
+- compression lows are offered, never marked by themselves: on those 17 days,
+  15 night drops of 25 to 67 mg/dL came back within 10 to 45 minutes with no tag
+  around them, and sensor error readings sat beside several, but a real low
+  treated without a tag looks the same. the first rule, any drop of 25 within
+  half an hour that one reading later came back near its start, offered 11 on
+  2026-11-16 and 3 were real lows: a slow fall at 1.4 mg/dL per minute, and lows
+  that stayed down or crept back over two hours. so a drop must now fall and
+  come back at 2 mg/dL per minute or faster (a return across missing readings
+  counts), get back half of the drop and stay there for 10 minutes, and its
+  start is measured over the 15 minutes before the fall, even before 22:00. on
+  that history it offers 9, all fast falls with fast returns.
+- state 18, "sensor errors" in xDrip+, carries no value and comes and goes:
+  13 of the first 15 runs across 37 sensor-days sat at the bottom or recovery
+  of compression lows, snapping back 20 to 44 mg/dL. so a sensor error inside
+  a dip lets its fall be slower (down to 1 mg/dL per minute) and shallower
+  (18 mg/dL, measured against either pre-dip or recovery), and a recovery across
+  sensor errors counts without dividing by the outage. non-meal notes (such as
+  walk, nursing, shower or train) do not hide a compression low or count as
+  meals, and already-marked readings are skipped so an earlier stretch cannot
+  swallow an unmarked continuation. single-reading suggestions add one minute to
+  their end so the API's `end > time` check accepts them. the failed states end
+  a sensor as expiry does, as xDrip+ counts them.
+- the chart draws left out readings as dots and bridges each break, whether
+  from left out or missing readings, with a dotted line from one counted
+  reading to the next, so the line reads as the level the page counts.
 - `tools/restore_history.py` turns a saved `/api/readings` into a log image. it is
   written from this description, independently of the Rust code.
 - backfill resumes from the oldest gap within the last 24 hours, not from the
@@ -129,11 +175,16 @@ encrypts the link before using control because Android does that implicitly.
   of a new topic per sensor. the payload names the sensor too. live readings go
   to the owner's topic as well, which outlives sensors but not a rename.
 - the page shows one person at a time and fetches only their readings and tags,
-  caching each person's readings apart.
+  caching each person's readings apart. "everyone" holds the first three
+  people's readings and tags side by side, drawn from the same caches and
+  brought up to date one person at a time, so the device still answers one
+  request at a time. it stops at three because a fourth hue does not stay
+  apart for colorblind readers in both themes. it compares on a fixed 70 to
+  180 mg/dL, since each person's own range would give bands that do not line up.
 - the page keeps all readings in the browser and works out its statistics there,
   fetching again only when the count in `/api/status` changes, with one request
-  at a time. tags work the same way through `tag_revision`. range changes need no request. the group chosen for targets lives in
-  the browser's `localStorage`, and the published figures live in the page.
+  at a time. tags work the same way through `tag_revision`. range changes need no request. each person's target group and trend score live in
+  the browser's `localStorage`, and the published figures live in the page. the page itself is gzipped at build time and served with an ETag and `cache-control: no-cache`, so browsers transfer ~41 KB on first visit and get `304 Not Modified` on reloads until a new build is flashed.
 - what lies ahead is never fitted as a line beyond 30 minutes: glucose follows
   meals, not trends. the rest of the day and the next 12 hours of a score are
   built from the user's own earlier days and shown as a spread. the score looks
@@ -145,6 +196,18 @@ encrypts the link before using control because Android does that implicitly.
   it holds and keeps the 10th, 50th and 90th percentile of what followed. a fixed
   cone was wrong both ways: while moving 1 mg/dL per minute the line missed by 44
   mg/dL at 30 minutes, and falls that level off pushed a symmetric cone to 0.
+- with at least a day of past moments and the last 2 hours unbroken, the window's
+  middle comes from a ridge regression instead: T1DMAI's AR baseline, one direct
+  fit per step on the change from the newest reading, from the reading and how
+  far each of the 23 before it sat from it, standardized, with alpha 1 and an
+  unpenalized intercept. the window is the 10th to 90th percentile of its misses
+  on the history it learned from. trained on the first 11 of 17 days of real
+  readings and scored on the last 5, its RMSE at 10, 20 and 30 minutes was 6.7,
+  8.7 and 10.3 mg/dL, against 7.0, 9.9 and 12.1 for the corrected line and 6.7,
+  9.2 and 11.2 for the last reading carried forward, and both windows held the
+  truth 85 to 90% of the time. it runs in the page, refitted when a reading
+  arrives, in about 40 ms on a desktop for 17 days. the turn below stays on the
+  line, as low-error models smooth falls and T1DMAI found they miss most lows.
   the reading at 30 minutes is not the one that matters on a rise, so the page
   also gives the highest point within the 30 minutes (the lowest while falling),
   measured the same way but grouped by the sensor's own rate, which leads the

@@ -76,8 +76,18 @@ sensor is tried with each code that is waiting for one, so two people can pair a
 the same time.
 
 the page shows one person at a time, with a button per person and their latest
-value at the top. the choice is remembered per browser. when a sensor reports
-`expired`, `ended` or `stopped`, its person button is highlighted and the page
+value at the top. the choice is remembered per browser.
+
+"everyone", the first of those buttons, draws the first three people on one
+chart, each in their own color and named at the end of their line, with a
+shaded band from 70 to 180 mg/dL so the lines compare. hovering shows each
+person's reading at that moment, and any drag zooms. under it a table compares
+the window side by side: mean, GMI, lowest and highest, time from 70 to 180, in
+their own range, below 70 and 54 and above 180, standard deviation, CV, GRI, and
+readings counted and left out. each person's own unreliable stretches and first
+days are left out as in their own view. tags, forecasts, "today", trend and
+targets stay in each person's own view. when a sensor reports
+`expired`, `ended`, `stopped` or `failed`, its person button is highlighted and the page
 shows a banner to pair a replacement, softening once a new code is waiting.
 
 ## MQTT
@@ -115,9 +125,9 @@ is mg/dL per minute.
 | `/api/summary?since=T&until=T` | the same between two Unix times |
 | `/api/summary?from=C&to=C` | the same between two clock values of the latest sensor |
 | `/api/readings?limit=N` | history, oldest first |
-| `/api/tags` | tags, oldest first |
-| `POST /api/tag` | add `time` and `name`, or rename with `old` as well |
-| `POST /api/tag/remove` | remove `time` and `name` |
+| `/api/tags` | tags, oldest first, with `kind`, `end` and `value` |
+| `POST /api/tag` | add `time` and `name`, with `kind`, `end` and `value` as the kind needs; change one with `old` and `old_end` as well |
+| `POST /api/tag/remove` | remove the tag with that `time`, `name`, `kind`, `end` and `value` |
 | `POST /api/person` | add `name`, or rename with `id` as well |
 | `POST /api/pair` | pair `code` for `person` |
 | `POST /api/forget` | forget the pairing `pairing`, or all of `person`'s; `history=delete` drops their readings |
@@ -135,11 +145,37 @@ click or tap the chart to tag that moment, or press "+" to choose a date and tim
 which starts at now. tags you have used are suggested, most used first, and typing
 filters them. a tag shows as a dot on the line, named when there is room, and
 hovering near one shows it beside the reading. clicking the dot renames or removes
-it. the readings table gives tags their own row, one row per exact time, among the
-newest 50 readings. names are lowercase, up to 32 bytes, and times are whole minutes.
+it. the readings table follows the chart's window, newest first, 300 rows at a time
+with "show more" for the rest, and gives every tag its own row, of any kind, with
+"change" to open it in the "+" box and "remove", which asks first. names are lowercase, up to 32 bytes, and times are whole minutes.
 tags belong to the person shown when they were added. they live on the device, so
 every browser sees the same ones, and they survive reboots, flashing and changing
 sensors.
+
+the "+" box has a tab for each kind of tag:
+
+| kind | what it holds |
+| --- | --- |
+| note | a name, like a meal or a walk, and an end when it lasted a while |
+| meter | a fingerstick value, from 20 to 600 mg/dL, and an optional note; the box says how far off the sensor was, and the chart draws it as a diamond joined to the sensor's reading |
+| unreliable | a stretch the sensor got wrong, with a reason such as heat, compression or pressure |
+
+readings in a stretch marked unreliable, and readings from each sensor's first 24
+hours, are left out of the statistics, targets, "today", the trend and the 30
+minute forecast. the chart still draws them as faint dots, joins the readings on
+either side with a dotted line, as it does across missing readings, and says how
+many are left out. two switches under "people and sensors" count them again; both start on, and
+each browser remembers its own choice. dragging across the chart with a mouse
+marks a stretch, and pressing a hatched stretch changes or removes it.
+
+at night, a drop of 25 mg/dL or more within half an hour, falling 2 mg/dL a minute
+or faster, that jumps back up as fast within two hours, gets back at least half of
+the drop and stays there for 10 minutes, with no meal or treatment note around it, is how lying on a
+sensor looks. slow falls, and lows that stay down or creep back, are more likely
+real and are not offered, unless the sensor reported "sensor error" during the
+dip, which allows a slower or shallower fall (18 mg/dL) and recovery across the error. the page offers the newest such dip under the chart,
+outlined on it, to mark as an unreliable stretch that covers only the readings
+that fell, or to turn down; a turned down dip is not offered again in that browser.
 
 the statistics follow the selected window, which is one of the range buttons,
 including "max" for everything held, or a span picked on the chart: ctrl+drag with
@@ -155,21 +191,24 @@ says where the day ends if the rest goes like one of them: a typical day, not a
 forecast. a day counts as full with 70% of its readings.
 
 with a reading from the last 15 minutes, the next 30 minutes and no further are
-shown under the value, on the main chart and in "today", as a likely window: where
-8 in 10 readings landed on your own history when glucose was moving at the same
-speed. falls usually level off, so their window leans upward. the text under the
+shown under the value, on the main chart and in "today", as a likely window. with
+a day of history and the last 2 hours unbroken, its middle comes from a model
+learned from your own history on how the 2 hours before a moment played out over
+the next 30 minutes, and the window holds 8 in 10 of its past misses. otherwise
+it follows the last half hour's slope, corrected by where 8 in 10 readings
+landed when glucose was moving at the same speed. the text under the
 value and the bar on the chart give the highest point of those 30 minutes, or the
 lowest while falling, with its likely range and when it tends to come; moments
 after a meal tag are measured apart from others. while rising 1
 mg/dL per minute or faster within 2 hours of a tag, the page suggests a short walk.
-any tag counts as a meal except ones naming a walk or nursing.
+any note counts as a meal except non-meal activities such as walk, nursing, shower, bath, sauna or train.
 
 the browser keeps readings between visits, so after the first visit the page
 opens at once and fetches only what is new. a first visit shows the last two days
 while the rest of the history loads.
 
 "trend" scores the 24 hours before each moment in the window, as the glycemia risk
-index (GRI) or time in range, remembered per browser. when the window ends now, it
+index (GRI) or time in range, remembered per person, per browser. when the window ends now, it
 looks 12 hours ahead by replaying each of your last 3 days, and shades the middle
 half. GRI uses fixed limits, its zones come from insulin-treated adults with
 diabetes, and it is not defined for pregnancy.
@@ -178,7 +217,7 @@ diabetes, and it is not defined for pregnancy.
 diabetes, type 1 or 2, older or high risk, and pregnancy. each figure links to a
 summary of its source. "met" and "not met" are used only for published targets;
 typical values and suggestions say how the reading compares instead. the group is
-remembered per browser. "my own range" uses the person's range set under "target
+remembered per person, per browser. "my own range" uses the person's range set under "target
 range", which defaults to 63 to 140 mg/dL. none of this is medical advice.
 
 history is kept per sensor and saved to flash after every session, so it

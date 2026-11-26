@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
-from harness import CODE, NOW, Broker, Run, saved_key
+from harness import CODE, NOW, Broker, Run, evaluate, saved_key
 from sensor import ADDRESS, Sensor
 
 OTHER_CODE = "7319"
@@ -329,7 +329,7 @@ def test_page_shows_one_person_at_a_time(tmp_path, signer):
     assert 'id="people"' in page and 'id="person-form"' in page
     assert '"/api/person"' in page and '"/api/forget", {pairing' in page
     assert 'localStorage.setItem("person"' in page
-    assert "person=${person}" in page
+    assert "person=${id}" in page and "(path, id = person)" in page
 
 
 def test_inactive_person_is_highlighted_apart(tmp_path, signer):
@@ -372,3 +372,106 @@ def test_live_readings_are_also_published_per_person(tmp_path, signer):
                   if "/person/" in topic]
     assert per_person == [("nanodrip/kitchen/person/me/glucose", 140, True),
                           ("nanodrip/kitchen/person/Sam/glucose", 95, True)]
+
+
+def test_switching_people_remembers_each_persons_targets(page):
+    got = evaluate(page, """(() => {
+      const pick = value => { $("profile").value = value; $("profile").onchange({target: {value}}) }
+      const snap = () => { renderChart(); return [person, profile, $("profile").value, target] }
+      pick("pregnant")
+      const zeroFirst = snap()
+      choosePerson(1)
+      const oneDefault = snap()
+      pick("diabetes")
+      const onePicked = snap()
+      choosePerson(0)
+      const backToZero = snap()
+      choosePerson(1)
+      const backToOne = snap()
+      return {zeroFirst, oneDefault, onePicked, backToZero, backToOne}
+    })()""")
+    assert got["zeroFirst"] == [0, "pregnant", "pregnant", [63, 140]]
+    assert got["oneDefault"] == [1, "typical", "typical", [70, 140]]
+    assert got["onePicked"] == [1, "diabetes", "diabetes", [70, 180]]
+    assert got["backToZero"] == [0, "pregnant", "pregnant", [63, 140]]
+    assert got["backToOne"] == [1, "diabetes", "diabetes", [70, 180]]
+
+
+def test_switching_people_uses_each_persons_own_device_range(page):
+    status = {"people": [
+        {"id": 0, "name": "me", "target_low": 65, "target_high": 135},
+        {"id": 1, "name": "Sam", "target_low": 75, "target_high": 175},
+    ]}
+    got = evaluate(page, f"""(() => {{
+      latestStatus = {json.dumps(status)}
+      renderTarget(latestStatus.people[0])
+      $("profile").value = "own"
+      $("profile").onchange({{target: {{value: "own"}}}})
+      const zero = [profile, target]
+      choosePerson(1)
+      $("profile").value = "own"
+      $("profile").onchange({{target: {{value: "own"}}}})
+      const one = [profile, target]
+      choosePerson(0)
+      renderChart()
+      const backToZero = [profile, target]
+      choosePerson(1)
+      renderChart()
+      const backToOne = [profile, target]
+      return {{zero, one, backToZero, backToOne}}
+    }})()""")
+    assert got["zero"] == ["own", [65, 135]]
+    assert got["one"] == ["own", [75, 175]]
+    assert got["backToZero"] == ["own", [65, 135]]
+    assert got["backToOne"] == ["own", [75, 175]]
+
+
+def test_reload_restores_the_remembered_persons_targets(page):
+    storage = {"person": "1", "profile:0": "pregnant", "profile:1": "diabetes"}
+    got = evaluate(page, """(() => {
+      renderChart()
+      const onOne = [person, profile, $("profile").value, target]
+      choosePerson(0)
+      renderChart()
+      const onZero = [person, profile, $("profile").value, target]
+      return {onOne, onZero}
+    })()""", storage=storage)
+    assert got["onOne"] == [1, "diabetes", "diabetes", [70, 180]]
+    assert got["onZero"] == [0, "pregnant", "pregnant", [63, 140]]
+
+
+def test_legacy_shared_profile_still_applies_until_changed(page):
+    got = evaluate(page, """(() => {
+      renderChart()
+      const zeroInitial = [profile, target]
+      choosePerson(1)
+      $("profile").value = "diabetes"
+      $("profile").onchange({target: {value: "diabetes"}})
+      const oneChanged = [profile, target]
+      choosePerson(0)
+      renderChart()
+      const zeroStill = [profile, target]
+      return {zeroInitial, oneChanged, zeroStill}
+    })()""", storage={"person": "0", "profile": "pregnant"})
+    assert got["zeroInitial"] == ["pregnant", [63, 140]]
+    assert got["oneChanged"] == ["diabetes", [70, 180]]
+    assert got["zeroStill"] == ["pregnant", [63, 140]]
+
+
+def test_switching_people_remembers_each_persons_score(page):
+    got = evaluate(page, """(() => {
+      const pick = value => { $("score").value = value; $("score").onchange({target: {value}}) }
+      pick("tir")
+      const zeroFirst = [person, score, $("score").value]
+      choosePerson(1)
+      const oneDefault = [person, score, $("score").value]
+      choosePerson(0)
+      const backToZero = [person, score, $("score").value]
+      return {zeroFirst, oneDefault, backToZero}
+    })()""")
+    assert got["zeroFirst"] == [0, "tir", "tir"]
+    assert got["oneDefault"] == [1, "gri", "gri"]
+    assert got["backToZero"] == [0, "tir", "tir"]
+    reloaded = evaluate(page, '[person, score, $("score").value]',
+                        storage={"person": "0", "score:0": "tir", "score:1": "gri"})
+    assert reloaded == [0, "tir", "tir"]

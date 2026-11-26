@@ -1,5 +1,6 @@
 """what leaves the device: the mqtt feed and the web ui."""
 
+import gzip
 import http.client
 import json
 import pathlib
@@ -162,6 +163,37 @@ def test_index_is_self_contained(tmp_path):
     run.close()
 
 
+def test_index_supports_gzip_and_etag_caching(tmp_path):
+    run = Run(Sensor(CODE), tmp_path, args=["--http", "127.0.0.1:0"])
+    conn = http.client.HTTPConnection("127.0.0.1", run.http_port, timeout=5)
+    conn.request("GET", "/")
+    plain_resp = conn.getresponse()
+    plain_body = plain_resp.read()
+    etag = plain_resp.getheader("etag")
+    assert plain_resp.status == 200 and etag
+    assert plain_resp.getheader("content-encoding") is None
+    assert "no-cache" in (plain_resp.getheader("cache-control") or "")
+    assert "accept-encoding" in (plain_resp.getheader("vary") or "").lower()
+
+    conn = http.client.HTTPConnection("127.0.0.1", run.http_port, timeout=5)
+    conn.request("GET", "/", headers={"Accept-Encoding": "gzip, deflate"})
+    gz_resp = conn.getresponse()
+    gz_body = gz_resp.read()
+    assert gz_resp.status == 200
+    assert gz_resp.getheader("content-encoding") == "gzip"
+    assert gz_resp.getheader("etag") == etag
+    assert len(gz_body) < len(plain_body) // 2
+    assert gzip.decompress(gz_body) == plain_body
+
+    conn = http.client.HTTPConnection("127.0.0.1", run.http_port, timeout=5)
+    conn.request("GET", "/", headers={"Accept-Encoding": "gzip", "If-None-Match": etag})
+    cached_resp = conn.getresponse()
+    assert cached_resp.status == 304
+    assert cached_resp.read() == b""
+    assert cached_resp.getheader("etag") == etag
+    run.close()
+
+
 def test_index_carries_the_logo_files(tmp_path):
     run = Run(Sensor(CODE), tmp_path, args=["--http", "127.0.0.1:0"])
     page = web(run, "/")[2].decode("ascii")
@@ -225,7 +257,7 @@ def test_index_shows_banner_for_inactive_sensor_states(tmp_path):
     banner = page.index('id="expired-banner"')
     assert hero_end < banner < controls
     for used in ('role="alert"', 'id="pair-expired"', "pair new sensor",
-                 "INACTIVE_STATES = [1, 15, 24]", "last reading ",
+                 "last reading ",
                  "waiting for new sensor", "expired-note"):
         assert used in page
 

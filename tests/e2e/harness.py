@@ -1,6 +1,7 @@
 """runs the nanodrip-sim binary against the emulated sensor and broker."""
 
 import json
+import os
 import pathlib
 import socket
 import struct
@@ -11,10 +12,22 @@ from cryptography.hazmat.primitives import serialization
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SIM = ROOT / "target" / "debug" / "nanodrip-sim"
+PAGE_RUNNER = pathlib.Path(__file__).with_name("page.mjs")
 CODE = "4271"
 CERT_A, CERT_B = b"A" * 450, b"B" * 300
 NOW = 1800000000
 MAX_IDLE_ROUNDS = 40
+
+
+def evaluate(page, expression, storage=None):
+    """the JSON value of an expression run after the page's own script, in UTC
+    so that local times in tests are known."""
+    argv = ["node", str(PAGE_RUNNER), str(page)]
+    if storage is not None:
+        argv.append(json.dumps(storage))
+    done = subprocess.run(argv, input=expression, capture_output=True,
+                          text=True, check=True, env={**os.environ, "TZ": "UTC"})
+    return json.loads(done.stdout)
 
 
 def backfill_requests(sensor):

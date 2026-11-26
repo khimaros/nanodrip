@@ -1,6 +1,6 @@
-//! names put on moments in time. changes are appended to their own ring of
-//! flash sectors and replayed at boot, so a tag is on flash before anyone is
-//! told it was saved. the ring overwrites its oldest sector when full.
+//! names put on moments, or stretches, of time. changes are appended to their
+//! own ring of flash sectors and replayed at boot, so a tag is on flash before
+//! anyone is told it was saved. the ring overwrites its oldest sector when full.
 
 use std::io;
 
@@ -9,24 +9,122 @@ use crate::people::PersonId;
 
 pub const MAX_NAME: usize = 32;
 const MAGIC: &[u8; 4] = b"NDTG";
-const VERSION: u8 = 1;
 const HEADER_SIZE: usize = 16;
-const RECORD_SIZE: usize = 40;
-const RECORDS_PER_SECTOR: usize = (SECTOR_SIZE - HEADER_SIZE) / RECORD_SIZE;
-const NAME_AT: usize = 6;
-/// the byte after the longest name, zero in records from before there were
-/// people, which gives those tags to the first person.
-const PERSON_AT: usize = NAME_AT + MAX_NAME;
 const ERASED: u8 = 0xFF;
 const CHECK_SEED: u8 = 0xA5;
 const OP_ADD: u8 = 1;
 const OP_REMOVE: u8 = 2;
+/// zero in the end field: a moment, not a stretch.
+const NO_END: u32 = 0;
+
+/// where a record's fields sit. each sector says which layout it holds, so
+/// sectors written before tags had an end are read as they are, and new
+/// changes go to sectors of the newest layout.
+struct Layout {
+    version: u8,
+    record_size: usize,
+    name_at: usize,
+    end_at: Option<usize>,
+    /// the kind byte, then a 16 bit value.
+    kind_at: Option<usize>,
+}
+
+impl Layout {
+    fn records_per_sector(&self) -> usize {
+        (SECTOR_SIZE - HEADER_SIZE) / self.record_size
+    }
+
+    /// the byte after the longest name, zero in records from before there
+    /// were people, which gives those tags to the first person.
+    fn person_at(&self) -> usize {
+        self.name_at + MAX_NAME
+    }
+}
+
+const FIRST: Layout = Layout {
+    version: 1,
+    record_size: 40,
+    name_at: 6,
+    end_at: None,
+    kind_at: None,
+};
+const CURRENT: Layout = Layout {
+    version: 2,
+    record_size: 48,
+    name_at: 10,
+    end_at: Some(6),
+    kind_at: Some(43),
+};
+
+fn layout(version: u8) -> Option<&'static Layout> {
+    [&FIRST, &CURRENT]
+        .into_iter()
+        .find(|layout| layout.version == version)
+}
+
+/// what a tag says. a note names what happened; an unreliable stretch holds
+/// readings the sensor got wrong; a meter reading is a fingerstick to compare
+/// the sensor with.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Note = 0,
+    Unreliable = 1,
+    Meter = 2,
+}
+
+const KINDS: [(Kind, &str); 3] = [
+    (Kind::Note, "note"),
+    (Kind::Unreliable, "unreliable"),
+    (Kind::Meter, "meter"),
+];
+
+/// what a meter can read, in mg/dL.
+pub const METER_RANGE: std::ops::RangeInclusive<u16> = 20..=600;
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        KINDS.iter().find(|(kind, _)| *kind == self).unwrap().1
+    }
+
+    pub fn named(name: &str) -> Option<Kind> {
+        KINDS
+            .iter()
+            .find(|(_, n)| *n == name)
+            .map(|(kind, _)| *kind)
+    }
+
+    fn from_byte(byte: u8) -> Option<Kind> {
+        KINDS
+            .iter()
+            .find(|(kind, _)| *kind as u8 == byte)
+            .map(|(kind, _)| *kind)
+    }
+}
 
 #[derive(Clone, PartialEq)]
 pub struct Tag {
     pub time: u32,
     pub name: String,
     pub person: PersonId,
+    /// when a stretch ends, after `time`; none for a moment.
+    pub end: Option<u32>,
+    pub kind: Kind,
+    /// a meter reading's mg/dL.
+    pub value: Option<u16>,
+}
+
+impl Tag {
+    /// a stretch of unreliable readings needs an end, a meter reading needs a
+    /// value a meter can show and no end, and a note may have an end only.
+    pub fn valid(&self) -> bool {
+        match self.kind {
+            Kind::Note => self.value.is_none(),
+            Kind::Unreliable => self.end.is_some() && self.value.is_none(),
+            Kind::Meter => {
+                self.end.is_none() && self.value.is_some_and(|v| METER_RANGE.contains(&v))
+            }
+        }
+    }
 }
 
 /// trims and lowercases a name, so one tag cannot split by spelling.
@@ -43,44 +141,66 @@ fn check(data: &[u8]) -> u8 {
 fn encode_header(seq: u32) -> [u8; HEADER_SIZE] {
     let mut header = [ERASED; HEADER_SIZE];
     header[..4].copy_from_slice(MAGIC);
-    header[4] = VERSION;
+    header[4] = CURRENT.version;
     header[8..12].copy_from_slice(&seq.to_le_bytes());
     header[HEADER_SIZE - 1] = check(&header[..HEADER_SIZE - 1]);
     header
 }
 
-fn decode_header(data: &[u8]) -> Option<u32> {
-    let valid = data[..4] == *MAGIC
-        && data[4] == VERSION
-        && data[HEADER_SIZE - 1] == check(&data[..HEADER_SIZE - 1]);
-    valid.then(|| word(data, 8))
+fn decode_header(data: &[u8]) -> Option<(u32, &'static Layout)> {
+    let valid = data[..4] == *MAGIC && data[HEADER_SIZE - 1] == check(&data[..HEADER_SIZE - 1]);
+    let found = layout(data[4]).filter(|_| valid)?;
+    Some((word(data, 8), found))
 }
 
-fn encode_record(op: u8, tag: &Tag) -> [u8; RECORD_SIZE] {
-    let name = tag.name.as_bytes();
-    let mut record = [0u8; RECORD_SIZE];
+fn encode_record(op: u8, tag: &Tag) -> Vec<u8> {
+    let (name, at) = (tag.name.as_bytes(), CURRENT.name_at);
+    let mut record = vec![0u8; CURRENT.record_size];
     record[0] = op;
     record[1] = name.len() as u8;
-    record[2..NAME_AT].copy_from_slice(&tag.time.to_le_bytes());
-    record[NAME_AT..NAME_AT + name.len()].copy_from_slice(name);
-    record[PERSON_AT] = tag.person;
-    record[RECORD_SIZE - 1] = check(&record[..RECORD_SIZE - 1]);
+    record[2..6].copy_from_slice(&tag.time.to_le_bytes());
+    if let Some(end_at) = CURRENT.end_at {
+        let end = tag.end.unwrap_or(NO_END);
+        record[end_at..end_at + 4].copy_from_slice(&end.to_le_bytes());
+    }
+    if let Some(kind_at) = CURRENT.kind_at {
+        record[kind_at] = tag.kind as u8;
+        record[kind_at + 1..kind_at + 3].copy_from_slice(&tag.value.unwrap_or(0).to_le_bytes());
+    }
+    record[at..at + name.len()].copy_from_slice(name);
+    record[CURRENT.person_at()] = tag.person;
+    let last = record.len() - 1;
+    record[last] = check(&record[..last]);
     record
 }
 
-fn decode_record(record: &[u8]) -> Option<(u8, Tag)> {
-    if record[RECORD_SIZE - 1] != check(&record[..RECORD_SIZE - 1]) {
+fn decode_record(layout: &Layout, record: &[u8]) -> Option<(u8, Tag)> {
+    let last = layout.record_size - 1;
+    if record[last] != check(&record[..last]) {
         return None;
     }
     let size = usize::from(record[1]).min(MAX_NAME);
-    let name = std::str::from_utf8(&record[NAME_AT..NAME_AT + size]).ok()?;
-    let name = name.to_string();
+    let name = std::str::from_utf8(&record[layout.name_at..layout.name_at + size]).ok()?;
+    let end = layout
+        .end_at
+        .map(|at| word(record, at))
+        .filter(|end| *end != NO_END);
+    let (kind, value) = match layout.kind_at {
+        Some(at) => {
+            let value = u16::from_le_bytes([record[at + 1], record[at + 2]]);
+            (Kind::from_byte(record[at])?, (value != 0).then_some(value))
+        }
+        None => (Kind::Note, None),
+    };
     Some((
         record[0],
         Tag {
             time: word(record, 2),
-            name,
-            person: record[PERSON_AT],
+            name: name.to_string(),
+            person: record[layout.person_at()],
+            end,
+            kind,
+            value,
         },
     ))
 }
@@ -98,17 +218,17 @@ impl Ring {
         sector * SECTOR_SIZE as u32
     }
 
-    /// every sector of ours, oldest first.
-    fn scan(&self) -> io::Result<Vec<(u32, u32)>> {
+    /// every sector of ours with its layout, oldest first.
+    fn scan(&self) -> io::Result<Vec<(u32, u32, &'static Layout)>> {
         let mut header = [0u8; HEADER_SIZE];
         let mut found = Vec::new();
         for sector in 0..self.flash.sectors() {
             self.flash.read(Self::sector_at(sector), &mut header)?;
-            if let Some(seq) = decode_header(&header) {
-                found.push((seq, sector));
+            if let Some((seq, layout)) = decode_header(&header) {
+                found.push((seq, sector, layout));
             }
         }
-        found.sort_unstable();
+        found.sort_unstable_by_key(|(seq, sector, _)| (*seq, *sector));
         Ok(found)
     }
 
@@ -125,10 +245,11 @@ impl Ring {
     }
 
     fn append(&mut self, op: u8, tag: &Tag) -> io::Result<()> {
-        if self.used == RECORDS_PER_SECTOR {
+        if self.used == CURRENT.records_per_sector() {
             self.advance()?;
         }
-        let at = Self::sector_at(self.newest) + (HEADER_SIZE + self.used * RECORD_SIZE) as u32;
+        let offset = HEADER_SIZE + self.used * CURRENT.record_size;
+        let at = Self::sector_at(self.newest) + offset as u32;
         self.used += 1;
         self.flash.write(at, &encode_record(op, tag))
     }
@@ -174,35 +295,42 @@ impl Tags {
 
     /// replays what `flash` holds and keeps later changes there.
     pub fn attach(&mut self, flash: Box<dyn Flash + Send>) -> io::Result<()> {
+        let full = CURRENT.records_per_sector();
         let mut ring = Ring {
             newest: flash.sectors() - 1,
-            used: RECORDS_PER_SECTOR,
+            used: full,
             seq: 0,
             flash,
         };
         let mut data = vec![0u8; SECTOR_SIZE];
-        for (seq, sector) in ring.scan()? {
+        for (seq, sector, layout) in ring.scan()? {
             ring.flash.read(Ring::sector_at(sector), &mut data)?;
-            let (records, _) = data[HEADER_SIZE..].as_chunks::<RECORD_SIZE>();
+            let records: Vec<&[u8]> = data[HEADER_SIZE..]
+                .chunks_exact(layout.record_size)
+                .collect();
             let used = records
                 .iter()
                 .position(|record| record.iter().all(|byte| *byte == ERASED))
-                .unwrap_or(RECORDS_PER_SECTOR);
-            for (op, tag) in records[..used].iter().filter_map(|r| decode_record(r)) {
+                .unwrap_or(records.len());
+            for (op, tag) in records[..used]
+                .iter()
+                .filter_map(|r| decode_record(layout, r))
+            {
                 self.replay(op, tag);
             }
-            (ring.newest, ring.used, ring.seq) = (sector, used, seq);
+            let current = std::ptr::eq(layout, &CURRENT);
+            (ring.newest, ring.used, ring.seq) = (sector, if current { used } else { full }, seq);
         }
         self.ring = Some(ring);
         Ok(())
     }
 
     fn record(&mut self, op: u8, tag: &Tag) -> io::Result<()> {
-        self.revision += 1;
-        match self.ring.as_mut() {
-            Some(ring) => ring.append(op, tag),
-            None => Ok(()),
+        if let Some(ring) = self.ring.as_mut() {
+            ring.append(op, tag)?;
         }
+        self.revision += 1;
+        Ok(())
     }
 
     pub fn add(&mut self, tag: Tag) -> io::Result<()> {
@@ -223,14 +351,17 @@ impl Tags {
         Ok(true)
     }
 
-    /// reports whether there was a tag to rename.
-    pub fn rename(&mut self, old: &Tag, name: String) -> io::Result<bool> {
+    /// changes a tag's name or end, adding the new one before removing the old
+    /// so a restart between them cannot lose it. reports whether there was a
+    /// tag to change.
+    pub fn change(&mut self, old: &Tag, name: String, end: Option<u32>) -> io::Result<bool> {
         if self.position(old).is_none() {
             return Ok(false);
         }
-        if old.name != name {
+        if old.name != name || old.end != end {
             self.add(Tag {
                 name,
+                end,
                 ..old.clone()
             })?;
             self.remove(old)?;
