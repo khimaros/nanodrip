@@ -17,7 +17,7 @@ use esp_idf_svc::sys::{
     esp_get_free_heap_size, esp_restart, esp_timer_get_time, heap_caps_get_free_size,
     heap_caps_get_largest_free_block, MALLOC_CAP_INTERNAL,
 };
-use nanodrip_app::{Feed, Pairing, People, SensorId, SensorName, Settings};
+use nanodrip_app::{Feed, MqttCursor, Pairing, People, SensorId, SensorName, Settings};
 use nanodrip_core::{Action, Channel, Session};
 use rand_core::OsRng;
 
@@ -204,6 +204,7 @@ pub struct Radio {
     persist: Persist,
     network: Network,
     saved: Settings,
+    saved_cursor: MqttCursor,
     /// the pairing and sensor of the session under way.
     pairing: Option<(Pairing, SensorId)>,
     rested: Vec<(SensorId, Instant)>,
@@ -217,6 +218,7 @@ impl Radio {
         persist: Persist,
         network: Network,
         saved: Settings,
+        saved_cursor: MqttCursor,
     ) -> Self {
         Self {
             ble,
@@ -224,6 +226,7 @@ impl Radio {
             persist,
             network,
             saved,
+            saved_cursor,
             pairing: None,
             rested: Vec::new(),
             refused: Vec::new(),
@@ -241,6 +244,17 @@ impl Radio {
     fn save_history(&mut self) {
         if let Err(error) = self.feed.save_history() {
             log::error!("saving history failed: {error}");
+        }
+    }
+
+    fn save_mqtt_cursor(&mut self) {
+        let cursor = self.feed.mqtt_cursor().clone();
+        if cursor != self.saved_cursor {
+            if let Err(error) = self.persist.save_mqtt_cursor(&cursor) {
+                log::error!("saving mqtt cursor failed: {error}");
+            } else {
+                self.saved_cursor = cursor;
+            }
         }
     }
 
@@ -499,8 +513,9 @@ impl Radio {
                 UNPAIRED_WAIT
             });
             self.save_history();
-            self.feed.flush();
             self.network.ensure();
+            self.feed.flush();
+            self.save_mqtt_cursor();
             self.report_memory();
             mark(&LAST_CYCLE_SECONDS);
             sleep(wait);

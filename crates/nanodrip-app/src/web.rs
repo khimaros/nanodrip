@@ -1,9 +1,10 @@
 //! tiny http server for the status page and its json api.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -782,31 +783,94 @@ fn stream_tags(
     stream.write_all(if separator == "[" { b"[]" } else { b"]" })
 }
 
-/// answers requests forever; run this on its own thread. each connection gets
-/// a thread so a silent one, like a browser's speculative socket, cannot hold
-/// up the rest. past the limit, connections are dropped to protect the heap.
+struct PoolState {
+    queue: VecDeque<TcpStream>,
+    busy: usize,
+}
+
+/// fixed queue of connections handed to long-lived worker threads. spawning a
+/// thread per request leaks 160 bytes of internal RAM per thread on ESP-IDF
+/// because its pthread TLS cleanup drops Rust's thread handle before std's
+/// deferred destructor can free it.
+struct Pool {
+    state: Mutex<PoolState>,
+    wake: Condvar,
+}
+
+struct Busy<'a>(&'a Pool);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().busy -= 1;
+    }
+}
+
+impl Pool {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PoolState {
+                queue: VecDeque::with_capacity(MAX_CONNECTIONS),
+                busy: 0,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn push(&self, stream: TcpStream, workers: usize) {
+        let mut state = self.state.lock().unwrap();
+        if state.busy + state.queue.len() >= workers {
+            return;
+        }
+        state.queue.push_back(stream);
+        drop(state);
+        self.wake.notify_one();
+    }
+
+    fn take(&self) -> (Busy<'_>, TcpStream) {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(stream) = state.queue.pop_front() {
+                state.busy += 1;
+                return (Busy(self), stream);
+            }
+            state = self.wake.wait(state).unwrap();
+        }
+    }
+}
+
+/// answers requests forever; run this on its own thread. a fixed pool of
+/// worker threads handles connections so a silent one, like a browser's
+/// speculative socket, cannot hold up the rest and no thread is spawned per
+/// request. past the limit, connections are dropped to protect the heap.
 pub fn serve(listener: TcpListener, shared: Arc<Shared>) {
-    let active = Arc::new(AtomicUsize::new(0));
+    let pool = Arc::new(Pool::new());
     let downloads = Arc::new(AtomicUsize::new(0));
+    let mut workers = 0;
+    for _ in 0..MAX_CONNECTIONS {
+        let (worker_pool, worker_shared, worker_downloads) = (
+            Arc::clone(&pool),
+            Arc::clone(&shared),
+            Arc::clone(&downloads),
+        );
+        let spawned = thread::Builder::new()
+            .stack_size(CONNECTION_STACK)
+            .spawn(move || loop {
+                let (_busy, stream) = worker_pool.take();
+                let _ = handle(stream, &worker_shared, &worker_downloads);
+            });
+        if spawned.is_ok() {
+            workers += 1;
+        }
+    }
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             thread::sleep(ACCEPT_BACKOFF);
             continue;
         };
-        if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
-            continue;
-        }
-        active.fetch_add(1, Ordering::Relaxed);
-        let (worker_active, worker_shared) = (Arc::clone(&active), Arc::clone(&shared));
-        let worker_downloads = Arc::clone(&downloads);
-        let spawned = thread::Builder::new()
-            .stack_size(CONNECTION_STACK)
-            .spawn(move || {
-                let _ = handle(stream, &worker_shared, &worker_downloads);
-                worker_active.fetch_sub(1, Ordering::Relaxed);
-            });
-        if spawned.is_err() {
-            active.fetch_sub(1, Ordering::Relaxed);
+        if workers == 0 {
+            let _ = handle(stream, &shared, &downloads);
+        } else {
+            pool.push(stream, workers);
         }
     }
 }

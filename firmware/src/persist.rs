@@ -10,7 +10,7 @@ use esp_idf_svc::sys::{
     esp_partition_subtype_t, esp_partition_subtype_t_ESP_PARTITION_SUBTYPE_DATA_UNDEFINED,
     esp_partition_t, esp_partition_type_t_ESP_PARTITION_TYPE_DATA, esp_partition_write,
 };
-use nanodrip_app::{Flash, MqttConfig, Pairing, People, Settings, SECTOR_SIZE};
+use nanodrip_app::{Flash, MqttConfig, MqttCursor, Pairing, People, Settings, SECTOR_SIZE};
 
 const NAMESPACE: &str = "nanodrip";
 const MAX_BLOB: usize = 4096;
@@ -32,6 +32,7 @@ const WIFI_PASS: &str = "wifi_pass";
 const MQTT_ADDRESS: &str = "mqtt_addr";
 const MQTT_USER: &str = "mqtt_user";
 const MQTT_PASS: &str = "mqtt_pass";
+const MQTT_CURSOR: &str = "mqtt_cursor";
 
 pub const LOG_PARTITION: &CStr = c"log";
 pub const TAG_PARTITION: &CStr = c"tags";
@@ -176,6 +177,16 @@ impl Persist {
         self.nvs.set_blob(MQTT_ADDRESS, address.as_bytes())?;
         self.nvs.set_blob(MQTT_USER, user.as_bytes())?;
         self.nvs.set_blob(MQTT_PASS, password.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn load_mqtt_cursor(&self) -> MqttCursor {
+        self.text(MQTT_CURSOR)
+            .map_or_else(MqttCursor::default, |text| MqttCursor::decode(&text))
+    }
+
+    pub fn save_mqtt_cursor(&mut self, cursor: &MqttCursor) -> Result<()> {
+        self.nvs.set_blob(MQTT_CURSOR, cursor.encode().as_bytes())?;
         Ok(())
     }
 

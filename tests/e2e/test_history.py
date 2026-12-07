@@ -3,6 +3,7 @@
 import http.client
 import itertools
 import json
+import os
 import pathlib
 import socket
 import struct
@@ -29,6 +30,9 @@ STALLED_HISTORY = 20000
 REQUEST_LIMIT = 5
 DRIP_GAP = 1
 DRIP_SLACK = 4
+POOL_WAVES = 2
+POOL_REQUESTS = 20
+POOL_SETTLE = 0.2
 RESTORE_TOOL = pathlib.Path(ROOT) / "tools" / "restore_history.py"
 
 
@@ -233,6 +237,50 @@ def test_a_request_sent_byte_by_byte_is_cut_off(tmp_path):
     conn.close()
     run.close()
     assert closed, "a client trickling a request must not hold a connection"
+
+
+def thread_ids(pid):
+    """os thread ids currently alive in the simulated server."""
+    return set(os.listdir(f"/proc/{pid}/task"))
+
+
+def test_http_reuses_worker_threads_across_requests(tmp_path):
+    run = Run(Sensor(CODE), tmp_path, args=["--http", "127.0.0.1:0"])
+    get(run, "/api/status")
+    before = thread_ids(run.proc.pid)
+    for _ in range(POOL_WAVES):
+        held = [socket.create_connection(("127.0.0.1", run.http_port))
+                for _ in range(STALLED_DOWNLOADS)]
+        time.sleep(POOL_SETTLE)
+        assert thread_ids(run.proc.pid) == before
+        for conn in held:
+            conn.close()
+        time.sleep(POOL_SETTLE)
+        assert get(run, "/api/status")["device"] == "sim"
+    for _ in range(POOL_REQUESTS):
+        get(run, "/api/status")
+    assert thread_ids(run.proc.pid) == before
+    run.close()
+
+
+def test_connections_past_the_limit_do_not_stall_later_requests(tmp_path):
+    run = Run(Sensor(CODE), tmp_path, args=["--http", "127.0.0.1:0"])
+    held = [socket.create_connection(("127.0.0.1", run.http_port))
+            for _ in range(STALLED_DOWNLOADS)]
+    time.sleep(POOL_SETTLE)
+    extra = socket.create_connection(("127.0.0.1", run.http_port))
+    extra.settimeout(2)
+    try:
+        assert extra.recv(64) == b""
+    except ConnectionResetError:
+        pass
+    finally:
+        extra.close()
+    for conn in held:
+        conn.close()
+    time.sleep(POOL_SETTLE)
+    assert get(run, "/api/status")["device"] == "sim"
+    run.close()
 
 
 def test_page_fetches_only_new_readings(tmp_path):

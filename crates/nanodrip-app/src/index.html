@@ -515,15 +515,21 @@ const SOURCES = {
   battelino: ["Battelino 2019", "https://doi.org/10.2337/dci19-0028",
     "international consensus on CGM cutpoints: time in, below and above range for each group, from 14 days of data with 70% captured."],
   shah: ["Shah 2019", "https://pmc.ncbi.nlm.nih.gov/articles/PMC7296129/",
-    "153 healthy people wore a blinded Dexcom G6 for up to 10 days: median 96% of time in 70 to 140, mean glucose 99, CV 17%."],
+    "153 healthy people wore a blinded Dexcom G6 for up to 10 days: median 96% (IQR 93 to 98) in 70 to 140, mean 99 +/- 7, SD 17 +/- 3, CV 17 +/- 3%."],
   carlson: ["Carlson 2024", "https://doi.org/10.1136/bmjdrc-2023-003989",
-    "413 uncomplicated pregnancies on Dexcom G6: mean glucose 98, 86% of time in 63 to 120, nearly stable across trimesters."],
+    "413 uncomplicated pregnancies on Dexcom G6 (median 123 days, PMC11097821): mean 98 +/- 7 (1st trimester 103, 2nd 98, 3rd 98; night 96 +/- 8, fasting 88 +/- 14, post-meal peak 126 +/- 22), SD 19 +/- 3, CV 19 +/- 3% (day 20%, night 17%), median 95% (93 to 96) in 63 to 140 and 86% (82 to 89) in 63 to 120."],
   durnwald: ["Durnwald 2024", "https://doi.org/10.2337/dc23-2149",
-    "768 pregnancies followed from before 17 weeks: those without gestational diabetes had a mean of 100 and 84 +/- 8% of time in 63 to 120."],
+    "768 pregnancies on blinded Dexcom G6 before 17 weeks: the 710 without GDM had mean 100 +/- 8, SD 19 +/- 3, CV 19 +/- 3%, 94 +/- 4% in 63 to 140, 84 +/- 8% in 63 to 120, and medians of 12% above 120 and 2.7% above 140."],
+  kusinski: ["Kusinski 2025 (DiGest)", "https://doi.org/10.2337/dc25-0452",
+    "secondary analysis of 361 GDM pregnancies in the DiGest trial (PMC7618813): mean <110, >=90% in 63 to 140, <10% above 140, and >=70% in 63 to 120 were linked to lower LGA and SGA risk (cohort CV 18 +/- 4%)."],
   pearls: ["ADA clinical pearls 2025", "https://professional.diabetes.org/sites/dpro/files/2025-06/DexcomClinicalPearls_FINAL.pdf",
-    "expert cases on CGM in pregnancy: one author suggests 95% of time in 63 to 140 and a mean under 100 for gestational diabetes, if achievable without lows."],
+    "expert cases on CGM in pregnancy: suggests up to 95% in 63 to 140 and a mean under 100 for gestational diabetes, if achievable without lows."],
   review: ["CGM in pregnancy review", "https://pmc.ncbi.nlm.nih.gov/articles/PMC12075183/",
-    "practical guide to CGM in pregnancy: repeats the type 1 targets, gives a suggested mean of 115 to 120, and notes it is not formally established."],
+    "practical guide to CGM in pregnancy: repeats the type 1 targets, gives a suggested mean of 115 to 120 (Murphy 2019), and notes it is not formally established."],
+  beck: ["Beck 2019", "https://doi.org/10.1177/1932296818822496",
+    "maps time in 70 to 180 to A1C in diabetes: 70% maps to ~7.0% A1C (~154 mg/dL mean) and 50% to ~7.9% A1C (~180 mg/dL mean), with wide individual spread."],
+  castaneda: ["Castaneda 2024", "https://doi.org/10.2337/dc23-1581",
+    "real-world MiniMed 780G study of time in tight range (70 to 140, PMC11043222): >50% aligns with GMI <6.8%, >45% with GMI <7.0%, and >58% with GMI <6.5%."],
   monnier: ["Monnier 2017", "https://serval.unil.ch/notice/serval:BIB_819F459AE3EF",
     "a CV of 36% separates stable from unstable glucose: lows rose significantly above it, especially with insulin."],
   bergenstal: ["Bergenstal 2018", "https://pmc.ncbi.nlm.nih.gov/articles/PMC6196826/",
@@ -619,43 +625,57 @@ const SCORES = {
     of: values => values.filter(g => g >= target[0] && g <= target[1]).length / values.length * 100},
 }
 const typicalBetween = (lo, hi) => value => value >= lo && value <= hi ? "typical" : "outside typical"
-const againstMedian = median => value => value > median ? "above median" : value < median ? "below median" : "at median"
-const noTarget = () => "no target"
 const suggestedBelow = limit => value => value < limit ? "meets suggestion" : "misses suggestion"
 const suggestedAbove = limit => value => value > limit ? "meets suggestion" : "misses suggestion"
+const suggestedAtLeast = limit => value => value >= limit ? "meets suggestion" : "misses suggestion"
 const suggestedBetween = (lo, hi) => value =>
   value < lo ? "below suggestion" : value > hi ? "above suggestion" : "meets suggestion"
+const inferredBelow = limit => value => value < limit ? "within inferred" : "above inferred"
 /// published cutpoints and goals. rows are [name, test, goal, shown value, soft
 /// check, source]: a goal earns met or not met, a soft check only says how the
-/// value compares, as typical values and suggestions are not targets.
+/// value compares, as typical values, suggestions and inferred bounds are not
+/// formal consensus targets.
 const PROFILES = {
-  typical: {label: "no diabetes", low: 70, high: 140, typical: true, source: "shah", typicalCv: "17 +/- 3%",
-    typicalMean: "99 +/- 7", meanCheck: typicalBetween(92, 106), cvCheck: typicalBetween(14, 20),
-    note: "not targets: median and middle half of 153 healthy people (Shah 2019). lows are more common in the first 48 hours of wear.",
+  typical: {label: "no diabetes", low: 70, high: 140, typical: true, source: "shah",
+    typicalMean: "99 +/- 7", meanCheck: typicalBetween(92, 106),
+    typicalSd: "17 +/- 3", sdCheck: typicalBetween(14, 20),
+    typicalCv: "17 +/- 3%", cvCheck: typicalBetween(14, 20),
+    note: "not targets: median and middle half (IQR) of 153 healthy people (Shah 2019); mean, SD and CV are mean +/- SD. lows are more common in the first 48 hours of wear.",
     rows: [["70 to 140", g => g >= 70 && g <= 140, null, "96% (93 to 98)", typicalBetween(93, 98)],
       ["below 70", g => g < 70, null, "1.1% (0.3 to 2.9)", typicalBetween(0.3, 2.9)],
       ["below 54", g => g < 54, null, "0% (0 to 0.2)", typicalBetween(0, 0.2)],
       ["above 140", g => g > 140, null, "2.1% (0.9 to 3.9)", typicalBetween(0.9, 3.9)],
       ["above 180", g => g > 180, null, "0% (0 to 0.2)", typicalBetween(0, 0.2)]]},
   diabetes: {label: "type 1 or type 2 diabetes", low: 70, high: 180, source: "battelino", cv: STABLE_CV,
-    note: `${CONSENSUS}, for personal adjustment with a clinician. under 25 with an A1C goal of 7.5%: about 60% in range.`,
+    typicalMean: "<154 inferred (~7% A1C)", meanCheck: inferredBelow(154), meanSource: "beck",
+    note: `${CONSENSUS}, for personal adjustment with a clinician. under 25 with an A1C goal of 7.5%: about 60% in range. tight range (>50% in 70 to 140) is a newer suggestion (Castaneda 2024); mean <154 is inferred from 70% TIR mapping to ~7.0% A1C (Beck 2019).`,
     rows: [["70 to 180", g => g >= 70 && g <= 180, [">", 70]],
+      ["70 to 140", g => g >= 70 && g <= 140, null, ">50% suggested", suggestedAbove(50), "castaneda"],
       ["below 70", g => g < 70, ["<", 4]],
       ["below 54", g => g < 54, ["<", 1]],
       ["above 180", g => g > 180, ["<", 25]],
       ["above 250", g => g > 250, ["<", 5]]]},
   older: {label: "older or high risk", low: 70, high: 180, source: "battelino", cv: STABLE_CV,
-    note: `${CONSENSUS}. these goals favour avoiding lows.`,
+    typicalMean: "<180 inferred (~7.9% A1C)", meanCheck: inferredBelow(180), meanSource: "beck",
+    note: `${CONSENSUS}. these goals favour avoiding lows. below 54 (<1% as a subset of <70) and above 180 (<49% from >50% in range and <1% below 70) are inferred directly from the consensus bounds; mean <180 is inferred from 50% TIR mapping to ~7.9% A1C (Beck 2019).`,
     rows: [["70 to 180", g => g >= 70 && g <= 180, [">", 50]],
       ["below 70", g => g < 70, ["<", 1]],
+      ["below 54", g => g < 54, null, "<1% inferred", inferredBelow(1)],
+      ["above 180", g => g > 180, null, "<49% inferred", inferredBelow(49)],
       ["above 250", g => g > 250, ["<", 10]]]},
   pregnant: {label: "pregnancy without diabetes", low: 63, high: 140, typical: true, source: "carlson",
+    extraSources: ["durnwald"],
     typicalMean: "98 +/- 7", meanCheck: typicalBetween(91, 105),
-    note: "not targets: 413 uncomplicated pregnancies (Carlson 2024) and 710 without gestational diabetes (Durnwald 2024). where only a median is published, the result says which side of it you are on.",
-    rows: [["63 to 140", g => g >= 63 && g <= 140, null, "95%", againstMedian(95), "pearls"],
-      ["63 to 120", g => g >= 63 && g <= 120, null, "84 +/- 8%", typicalBetween(76, 92), "durnwald"],
-      ["below 63", g => g < 63, null, "1.8%", againstMedian(1.8)],
-      ["above 140", g => g > 140, null, "2.5%", againstMedian(2.5)]]},
+    typicalNightMean: "96 +/- 8", nightMeanCheck: typicalBetween(88, 104),
+    typicalSd: "19 +/- 3", sdCheck: typicalBetween(16, 22),
+    typicalCv: "19 +/- 3%", cvCheck: typicalBetween(16, 22),
+    note: "not targets: median and middle half (IQR) of 413 uncomplicated pregnancies (Carlson 2024; 1st trimester mean 103, 2nd/3rd 98, fasting 88 +/- 14, post-meal peak 126 +/- 22, daytime CV 20%, night 17%). corroborated by 710 pregnancies without GDM (Durnwald 2024: mean 100 +/- 8, 94 +/- 4% in 63 to 140, 84 +/- 8% in 63 to 120, CV 19 +/- 3%).",
+    rows: [["63 to 140", g => g >= 63 && g <= 140, null, "95% (93 to 96)", typicalBetween(93, 96)],
+      ["63 to 120", g => g >= 63 && g <= 120, null, "86% (82 to 89)", typicalBetween(82, 89)],
+      ["below 63", g => g < 63, null, "1.8% (0.9 to 3.2)", typicalBetween(0.9, 3.2)],
+      ["below 54", g => g < 54, null, "0.7% (0.4 to 1.3)", typicalBetween(0.4, 1.3)],
+      ["above 120", g => g > 120, null, "11% (7 to 16)", typicalBetween(7, 16)],
+      ["above 140", g => g > 140, null, "2.5% (1.3 to 4.1)", typicalBetween(1.3, 4.1)]]},
   pregnancy: {label: "pregnancy with type 1 diabetes", low: 63, high: 140, source: "battelino", cv: STABLE_CV,
     typicalMean: "115 to 120 suggested", meanCheck: suggestedBetween(115, 120), meanSource: "review",
     note: `${CONSENSUS}. based on limited evidence. premeal and after-meal targets still apply. the mean is a suggestion (Murphy 2019), not formally established.`,
@@ -664,12 +684,14 @@ const PROFILES = {
       ["below 54", g => g < 54, ["<", 1]],
       ["above 140", g => g > 140, ["<", 25]]]},
   gestational: {label: "pregnancy with type 2 or gestational diabetes", low: 63, high: 140, source: "battelino",
-    cv: STABLE_CV, typicalMean: "under 100 suggested", meanCheck: suggestedBelow(100), meanSource: "pearls",
-    note: `no agreed percentages: ${CONSENSUS} gives only this range. the figures shown are one expert's suggestion for gestational diabetes (ADA clinical pearls 2025), and <4% is the type 1 target.`,
-    rows: [["63 to 140", g => g >= 63 && g <= 140, null, "95% suggested", suggestedAbove(95), "pearls"],
+    extraSources: ["pearls"],
+    cv: STABLE_CV, typicalMean: "<110 suggested", meanCheck: suggestedBelow(110), meanSource: "kusinski",
+    note: `no formal consensus percentages: ${CONSENSUS} gives only the 63 to 140 range. the DiGest trial (Kusinski 2025) linked >=90% in 63 to 140, <10% above 140, >=70% in 63 to 120 and mean <110 to lower LGA/SGA risk (cohort CV 18 +/- 4%). ADA clinical pearls 2025 suggests up to 95% and mean <100 if achievable without lows; <4% and <1% lows come from the type 1 consensus.`,
+    rows: [["63 to 140", g => g >= 63 && g <= 140, null, ">=90% suggested", suggestedAtLeast(90), "kusinski"],
+      ["63 to 120", g => g >= 63 && g <= 120, null, ">=70% suggested", suggestedAtLeast(70), "kusinski"],
       ["below 63", g => g < 63, null, "<4% for type 1", suggestedBelow(4)],
       ["below 54", g => g < 54, null, "<1% for type 1", suggestedBelow(1)],
-      ["above 140", g => g > 140, null, "none agreed", noTarget]]},
+      ["above 140", g => g > 140, null, "<10% suggested", suggestedBelow(10), "kusinski"]]},
   own: {label: "my own range", note: "your range from settings. no published goals apply to it.", rows: []},
 }
 const MARGIN = {top: 12, right: 12, bottom: 24, left: 38}
@@ -989,9 +1011,9 @@ function goalRow(cells, status, source) {
   return row
 }
 
-function renderGoals(points, mean, cv, days, captured) {
+function renderGoals(points, mean, sd, cv, days, captured) {
   const active = PROFILES[profile]
-  const cited = new Set()
+  const cited = new Set(active.extraSources || [])
   const row = (cells, status, source) => {
     if (source) cited.add(source)
     return goalRow(cells, status, source)
@@ -1004,6 +1026,17 @@ function renderGoals(points, mean, cv, days, captured) {
   if (active.typicalMean) {
     rows.push(row(["mean glucose", `${mean} mg/dL`, active.typicalMean], active.meanCheck(mean),
       active.meanSource || active.source))
+  }
+  if (active.typicalNightMean) {
+    const night = points.filter(p => new Date(p.time * 1000).getHours() < 6)
+    if (night.length) {
+      const nightMean = Math.round(night.reduce((sum, p) => sum + p.glucose, 0) / night.length)
+      rows.push(row(["night mean (00:00 to 06:00)", `${nightMean} mg/dL`, active.typicalNightMean],
+        active.nightMeanCheck(nightMean), active.source))
+    }
+  }
+  if (active.typicalSd) {
+    rows.push(row(["standard deviation", `${sd} mg/dL`, active.typicalSd], active.sdCheck(sd), active.source))
   }
   if (active.cv) rows.push(row(["variability (CV)", `${cv}%`, `<${active.cv}%`], metText(cv < active.cv), "monnier"))
   else if (active.typicalCv) {
@@ -1695,7 +1728,7 @@ function renderStats(points, start, end) {
   show("highest", `${highest.glucose} mg/dL`, clockTime(highest.time))
   show("lows", episodes(points, v => v < target[0]), "15 minutes or longer")
   show("highs", episodes(points, v => v > target[1]), "15 minutes or longer")
-  renderGoals(points, Math.round(mean), Math.round(sd / mean * 100), days,
+  renderGoals(points, Math.round(mean), Math.round(sd), Math.round(sd / mean * 100), days,
     Math.min(100, points.length / expected * 100))
 }
 

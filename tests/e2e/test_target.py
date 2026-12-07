@@ -6,7 +6,7 @@ import urllib.parse
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
-from harness import CODE, Run, saved_key
+from harness import CODE, Run, evaluate, saved_key
 from sensor import Sensor
 
 HTTP = ["--http", "127.0.0.1:0"]
@@ -185,3 +185,60 @@ def test_a_backwards_range_is_empty(tmp_path, signer):
     assert summary["below_seconds"] == 0
     assert summary["mean"] is None
     run.close()
+
+
+def test_pregnancy_without_diabetes_targets_are_complete_and_sourced(page):
+    got = evaluate(page, """(() => {
+      const p = PROFILES.pregnant
+      return {
+        names: p.rows.map(r => r[0]),
+        mean: p.typicalMean ?? null,
+        nightMean: p.typicalNightMean ?? null,
+        sd: p.typicalSd ?? null,
+        cv: p.typicalCv ?? null,
+        statuses: p.rows.map(r => r[4](50)),
+        typicalChecks: [
+          p.rows[0][4](95), p.rows[1][4](86), p.rows[2][4](1.8),
+          p.rows[3][4](0.7), p.rows[4][4](11), p.rows[5][4](2.5),
+          p.meanCheck(98), p.nightMeanCheck?.(96) ?? null,
+          p.sdCheck?.(19) ?? null, p.cvCheck?.(19) ?? null,
+        ],
+      }
+    })()""")
+    assert got["names"] == ["63 to 140", "63 to 120", "below 63", "below 54", "above 120", "above 140"]
+    assert got["mean"] == "98 +/- 7"
+    assert got["nightMean"] == "96 +/- 8"
+    assert got["sd"] == "19 +/- 3"
+    assert got["cv"] == "19 +/- 3%"
+    assert all(s in ("typical", "outside typical") for s in got["statuses"])
+    assert got["typicalChecks"] == ["typical"] * 10
+
+
+def test_all_profiles_fill_gaps_and_cite_defined_sources(page):
+    got = evaluate(page, """(() => {
+      const missing = []
+      const noTargets = []
+      for (const [id, p] of Object.entries(PROFILES)) {
+        const keys = [p.source, p.meanSource, ...(p.extraSources || []), ...p.rows.map(r => r[5])].filter(Boolean)
+        for (const k of keys) if (!SOURCES[k]) missing.push([id, k])
+        for (const r of p.rows) if (r[3] === "none agreed") noTargets.push([id, r[0]])
+      }
+      return {
+        missing,
+        noTargets,
+        gestationalAbove140: PROFILES.gestational.rows.find(r => r[0] === "above 140")?.[3] ?? null,
+        diabetesHasTight: PROFILES.diabetes.rows.some(r => r[0] === "70 to 140"),
+        diabetesMean: PROFILES.diabetes.typicalMean ?? null,
+        olderNames: PROFILES.older.rows.map(r => r[0]),
+        olderMean: PROFILES.older.typicalMean ?? null,
+        sourcesHaveUrls: Object.values(SOURCES).every(([, url, text]) => url.startsWith("https://") && text.length > 20),
+      }
+    })()""")
+    assert got["missing"] == []
+    assert got["noTargets"] == []
+    assert "10%" in (got["gestationalAbove140"] or "")
+    assert got["diabetesHasTight"] is True
+    assert "154" in (got["diabetesMean"] or "")
+    assert "below 54" in got["olderNames"] and "above 180" in got["olderNames"]
+    assert "180" in (got["olderMean"] or "")
+    assert got["sourcesHaveUrls"] is True

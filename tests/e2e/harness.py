@@ -221,4 +221,8 @@ class Broker:
         return [m for m in self.messages if "/person/" not in m[0]]
 
     def close(self):
+        try:
+            self.listener.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.listener.close()

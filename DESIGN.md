@@ -148,12 +148,16 @@ encrypts the link before using control because Android does that implicitly.
   empty request.
 - `/api/readings` is streamed a page at a time: long history as JSON does not fit
   in memory, and building it in one piece crashed the device.
-- the server takes 4 connections and at most 2 history downloads; more get a 503.
-  a slow or sleeping client holds a download for as long as each write makes
-  progress, and 4 of them used to lock everyone out. the page fetches the whole
-  history once, then only the newest readings plus the last one it holds, and
-  falls back to the whole history when that one does not line up (a backfill).
-  refreshes never overlap, so a slow link cannot pile up downloads.
+- the server keeps a fixed pool of 4 worker threads and at most 2 history
+  downloads; more downloads get a 503, and connections past the pool size are
+  dropped. reusing workers avoids spawning a thread per request, which leaked
+  160 bytes of internal RAM per thread on ESP-IDF because its pthread TLS
+  cleanup discards Rust's thread handle before `std`'s deferred destructor can
+  free it. a slow or sleeping client holds a download for as long as each write
+  makes progress, and 4 of them used to lock everyone out. the page fetches the
+  whole history once, then only the newest readings plus the last one it holds,
+  and falls back to the whole history when that one does not line up (a
+  backfill). refreshes never overlap, so a slow link cannot pile up downloads.
 - readings never change once stored, so the browser keeps them in IndexedDB and a
   visit fetches only what is new. the cache is trusted only while the device's
   count and newest reading match it; a backfill, a wiped or restored log, or
@@ -169,11 +173,18 @@ encrypts the link before using control because Android does that implicitly.
   stopped seeing a sensor a reboot found at once; a sensor that is really away
   costs a reboot every 30 minutes, which loses nothing. scans do not filter
   duplicates, so a stale controller list cannot hide the sensor.
-- MQTT uses a short connection per flush at QoS 1, and unconfirmed messages stay
-  queued (up to one day). retained values live on `glucose` only. topics carry the
-  sensor so two sensors cannot overwrite each other's retained value, at the cost
-  of a new topic per sensor. the payload names the sensor too. live readings go
-  to the owner's topic as well, which outlives sensors but not a rename.
+- MQTT uses a short connection per flush at QoS 1. live and backfilled readings
+  both go to the sensor's `glucose` topic and the owner's `person/<name>/glucose`
+  topic, sorted oldest to newest at flush time and without a `backfill` field so
+  recovered readings look the same as realtime data. only the newest stored
+  reading for a sensor or person is published with `retain` set, so older
+  backfilled readings never overwrite the broker's retained latest value. the
+  last confirmed sensor clock per sensor is saved in NVS (`mqtt_cursor`), so
+  unsent readings survive a broker outage across reboots (up to three days in
+  memory); sensors with history from before MQTT was enabled are not replayed.
+  topics carry the sensor so two sensors cannot overwrite each other's retained
+  value, at the cost of a new topic per sensor, and the payload names the sensor
+  too. the owner's topic outlives sensors but not a rename.
 - the page shows one person at a time and fetches only their readings and tags,
   caching each person's readings apart. "everyone" holds the first three
   people's readings and tags side by side, drawn from the same caches and

@@ -1,6 +1,5 @@
 //! turns session results into history and queued mqtt messages.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -8,14 +7,17 @@ use nanodrip_core::{BackfillRecord, Reading};
 
 use crate::log::{Flash, Log};
 use crate::mqtt::{Connection, Message};
+use crate::people::sensor_from_hex;
 use crate::settings::{MqttConfig, Settings};
-use crate::store::{hex_id, Entry, SensorId, SensorName, Store};
+use crate::store::{hex_id, Entry, SensorId, SensorName, Store, DUPLICATE_WINDOW_SECONDS};
 use crate::tags::Tags;
 
-/// one day at the five minute cadence; older unsent values are dropped.
-const MAX_PENDING: usize = 288;
+/// three days at the five minute cadence, enough for a full sensor walk-back
+/// or a long broker outage; older unsent readings are dropped.
+const MAX_PENDING_READINGS: usize = 864;
 /// a wall clock before this has not been set yet.
 pub(crate) const MIN_VALID_UNIX: u64 = 1_600_000_000;
+const TOPIC_GLUCOSE: &str = "glucose";
 
 #[derive(Default)]
 pub struct HistoryLog {
@@ -74,9 +76,70 @@ pub struct Logged {
     pub base: u32,
 }
 
+/// newest sensor clock confirmed by the mqtt broker for each sensor, kept
+/// across reboots so unsent readings still go out when the broker returns.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MqttCursor {
+    sensors: Vec<(SensorId, u32)>,
+}
+
+impl MqttCursor {
+    pub fn get(&self, sensor: &SensorId) -> Option<u32> {
+        self.sensors
+            .iter()
+            .find(|(id, _)| id == sensor)
+            .map(|(_, clock)| *clock)
+    }
+
+    fn seed(&mut self, sensor: SensorId, clock: u32) {
+        if self.get(&sensor).is_none() {
+            self.sensors.push((sensor, clock));
+        }
+    }
+
+    fn advance(&mut self, sensor: SensorId, clock: u32) {
+        if let Some((_, held)) = self.sensors.iter_mut().find(|(id, _)| *id == sensor) {
+            *held = (*held).max(clock);
+        } else {
+            self.sensors.push((sensor, clock));
+        }
+    }
+
+    fn retain_sensors(&mut self, known: &[SensorId]) {
+        self.sensors.retain(|(id, _)| known.contains(id));
+    }
+
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        for (sensor, clock) in &self.sensors {
+            out.push_str(&format!("{}\t{clock}\n", hex_id(sensor)));
+        }
+        out
+    }
+
+    pub fn decode(text: &str) -> Self {
+        let mut sensors = Vec::new();
+        for line in text.lines() {
+            let Some((hex, clock)) = line.split_once('\t') else {
+                continue;
+            };
+            if let (Some(sensor), Ok(clock)) = (sensor_from_hex(hex), clock.parse()) {
+                sensors.push((sensor, clock));
+            }
+        }
+        Self { sensors }
+    }
+}
+
+struct Pending {
+    entry: Entry,
+    sensor_sent: bool,
+}
+
 pub struct Feed {
     shared: Arc<Shared>,
-    queue: VecDeque<Message>,
+    pending: Vec<Pending>,
+    cursor: MqttCursor,
     sensor: SensorId,
     /// the sensor had nothing before this reading. kept in memory only, since
     /// finding out again after a reboot costs one empty request.
@@ -91,9 +154,34 @@ impl Feed {
         };
         Self {
             shared: Arc::new(shared),
-            queue: VecDeque::new(),
+            pending: Vec::new(),
+            cursor: MqttCursor::default(),
             sensor: [0; 6],
             history_floor: None,
+        }
+    }
+
+    pub fn mqtt_cursor(&self) -> &MqttCursor {
+        &self.cursor
+    }
+
+    /// restores the saved broker cursor and queues any stored readings newer
+    /// than it so an outage across a reboot still delivers them in order.
+    pub fn load_mqtt_cursor(&mut self, cursor: MqttCursor) {
+        self.cursor = cursor;
+        if self.mqtt_config().is_none() {
+            return;
+        }
+        let store = self.shared.store.lock().unwrap();
+        let mut recovered = Vec::new();
+        for (sensor, after) in &self.cursor.sensors {
+            recovered.extend(store.entries_after(sensor, *after));
+        }
+        drop(store);
+        recovered.sort_by_key(|entry| (entry.instant(), entry.clock));
+        let skip = recovered.len().saturating_sub(MAX_PENDING_READINGS);
+        for entry in recovered.into_iter().skip(skip) {
+            self.queue_entry(entry);
         }
     }
 
@@ -158,34 +246,60 @@ impl Feed {
 
     /// the topic of a sensor, or with `person` set, of whoever owns it, which
     /// stays the same when they change sensors.
-    fn topic(&self, entry: &Entry, kind: &str, person: bool) -> String {
-        let device = &self.shared.device;
+    fn topic(shared: &Shared, entry: &Entry, person: bool) -> String {
+        let device = &shared.device;
         if !person {
-            return format!("nanodrip/{device}/{}/{kind}", hex_id(&entry.sensor));
+            return format!(
+                "nanodrip/{device}/{}/{TOPIC_GLUCOSE}",
+                hex_id(&entry.sensor)
+            );
         }
-        let settings = self.shared.settings.lock().unwrap();
+        let settings = shared.settings.lock().unwrap();
         let people = &settings.people;
         let name = people
             .person(people.owner(&entry.sensor))
             .map_or("", |p| &p.name);
-        format!("nanodrip/{device}/person/{name}/{kind}")
+        format!("nanodrip/{device}/person/{name}/{TOPIC_GLUCOSE}")
     }
 
-    fn enqueue(&mut self, entry: &Entry, topic: String, retain: bool) {
-        if self.mqtt_config().is_none() {
-            return;
-        }
-        if self.queue.len() == MAX_PENDING {
-            self.queue.pop_front();
-        }
-        self.queue.push_back(Message {
-            topic,
-            payload: entry.to_json(),
-            retain,
-        });
-        self.shared
+    fn update_pending_count(&self) {
+        let count: usize = self
             .pending
-            .store(self.queue.len(), Ordering::Relaxed);
+            .iter()
+            .map(|item| if item.sensor_sent { 1 } else { 2 })
+            .sum();
+        self.shared.pending.store(count, Ordering::Relaxed);
+    }
+
+    fn queue_entry(&mut self, entry: Entry) {
+        self.pending.retain(|item| {
+            item.entry.sensor != entry.sensor
+                || item.entry.clock.abs_diff(entry.clock) >= DUPLICATE_WINDOW_SECONDS
+        });
+        self.pending.push(Pending {
+            entry,
+            sensor_sent: false,
+        });
+        if self.pending.len() > MAX_PENDING_READINGS {
+            self.pending
+                .sort_by_key(|item| (item.entry.instant(), item.entry.clock));
+            let excess = self.pending.len() - MAX_PENDING_READINGS;
+            self.pending.drain(..excess);
+        }
+        self.update_pending_count();
+    }
+
+    fn record_entry(&mut self, entry: &Entry) {
+        let prior = self
+            .shared
+            .store
+            .lock()
+            .unwrap()
+            .latest_clock(&entry.sensor);
+        if self.store(entry) && self.mqtt_config().is_some() {
+            self.cursor.seed(entry.sensor, prior.unwrap_or(0));
+            self.queue_entry(entry.clone());
+        }
     }
 
     /// records a live reading against the wall clock `now`.
@@ -205,12 +319,7 @@ impl Feed {
             trend: reading.trend,
             backfill: false,
         };
-        if self.store(&entry) {
-            for person in [false, true] {
-                let topic = self.topic(&entry, "glucose", person);
-                self.enqueue(&entry, topic, true);
-            }
-        }
+        self.record_entry(&entry);
         entry
     }
 
@@ -224,22 +333,78 @@ impl Feed {
             trend: record.trend,
             backfill: true,
         };
-        if self.store(&entry) {
-            let topic = self.topic(&entry, "backfill", false);
-            self.enqueue(&entry, topic, false);
-        }
+        self.record_entry(&entry);
         entry
     }
 
-    /// delivers queued messages in order. anything unconfirmed stays queued
-    /// for the next flush, so a broker outage does not lose readings.
+    /// whether `entry` is the newest stored reading for its sensor or owner,
+    /// so backfilled readings never overwrite the broker's retained latest value.
+    fn is_latest(shared: &Shared, entry: &Entry, person: bool) -> bool {
+        let store = shared.store.lock().unwrap();
+        if !person {
+            return store.latest_clock(&entry.sensor) == Some(entry.clock);
+        }
+        let settings = shared.settings.lock().unwrap();
+        let owner = settings.people.owner(&entry.sensor);
+        let owned: Vec<SensorId> = store
+            .sensors()
+            .into_iter()
+            .filter(|s| settings.people.owner(&s.id) == owner)
+            .map(|s| s.id)
+            .collect();
+        store
+            .latest(Some(&owned))
+            .is_some_and(|latest| latest.sensor == entry.sensor && latest.clock == entry.clock)
+    }
+
+    fn publish_item(shared: &Shared, connection: &mut Connection, item: &mut Pending) -> bool {
+        let payload = item.entry.to_mqtt_json();
+        if !item.sensor_sent {
+            let message = Message {
+                topic: Self::topic(shared, &item.entry, false),
+                payload: payload.clone(),
+                retain: Self::is_latest(shared, &item.entry, false),
+            };
+            if connection.publish(&message).is_err() {
+                return false;
+            }
+            item.sensor_sent = true;
+        }
+        let message = Message {
+            topic: Self::topic(shared, &item.entry, true),
+            payload,
+            retain: Self::is_latest(shared, &item.entry, true),
+        };
+        connection.publish(&message).is_ok()
+    }
+
+    /// delivers queued readings in chronological order on the glucose topics.
+    /// anything unconfirmed stays queued for the next flush, so a broker outage
+    /// does not lose readings.
     pub fn flush(&mut self) {
         let Some(config) = self.mqtt_config() else {
+            self.pending.clear();
+            self.update_pending_count();
             return;
         };
-        if self.queue.is_empty() {
+        let known: Vec<SensorId> = self
+            .shared
+            .store
+            .lock()
+            .unwrap()
+            .sensors()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        self.pending
+            .retain(|item| known.contains(&item.entry.sensor));
+        self.cursor.retain_sensors(&known);
+        if self.pending.is_empty() {
+            self.update_pending_count();
             return;
         }
+        self.pending
+            .sort_by_key(|item| (item.entry.instant(), item.entry.clock));
         let client_id = format!("nanodrip-{}", self.shared.device);
         let opened = Connection::open(
             &config.address,
@@ -248,16 +413,15 @@ impl Feed {
             config.password.as_deref(),
         );
         if let Ok(mut connection) = opened {
-            while let Some(message) = self.queue.front() {
-                if connection.publish(message).is_err() {
+            while !self.pending.is_empty() {
+                if !Self::publish_item(&self.shared, &mut connection, &mut self.pending[0]) {
                     break;
                 }
-                self.queue.pop_front();
+                let done = self.pending.remove(0);
+                self.cursor.advance(done.entry.sensor, done.entry.clock);
             }
             connection.close();
         }
-        self.shared
-            .pending
-            .store(self.queue.len(), Ordering::Relaxed);
+        self.update_pending_count();
     }
 }

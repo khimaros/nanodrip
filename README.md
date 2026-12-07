@@ -95,20 +95,24 @@ shows a banner to pair a replacement, softening once a new code is waiting.
 set the broker under "mqtt broker" in the web UI, as `host:port` with an optional
 login, or at build time with `NANODRIP_MQTT`. MQTT stays off until one is set.
 
-published at QoS 1 as JSON. values wait in memory while the broker is away.
+published at QoS 1 as JSON in chronological order. backfilled readings are
+published on the same `glucose` topics as realtime readings; only the newest
+reading for a sensor or person is retained so older recovered readings never
+overwrite the broker's last value. the last confirmed reading per sensor is
+saved in NVS, so readings collected during a broker outage still go out after a
+reboot.
 
 | topic | retained | content |
 | --- | --- | --- |
-| `nanodrip/<device>/<sensor>/glucose` | yes | each live reading |
-| `nanodrip/<device>/<sensor>/backfill` | no | readings recovered after a gap |
-| `nanodrip/<device>/person/<name>/glucose` | yes | each live reading, by who wears the sensor |
+| `nanodrip/<device>/<sensor>/glucose` | latest only | each live or backfilled reading |
+| `nanodrip/<device>/person/<name>/glucose` | latest only | each live or backfilled reading, by who wears the sensor |
 
 `<sensor>` changes with each new sensor, so follow a person's topic instead, or
 subscribe to `nanodrip/<device>/+/glucose`. the last value of a finished sensor
 stays retained on the broker until it is cleared, and so does a person's after a
 rename.
 
-    {"sensor":"db5e369f16c2","clock":863970,"time":1799999970,"glucose":143,"state":6,"trend":1.1,"backfill":false}
+    {"sensor":"db5e369f16c2","clock":863970,"time":1799999970,"glucose":143,"state":6,"trend":1.1}
 
 `sensor` is the BLE address of the sensor. `glucose` is null unless the sensor
 reports a trustworthy value, for example during warmup. `clock` is seconds since
@@ -215,10 +219,11 @@ diabetes, and it is not defined for pregnancy.
 
 "targets" compares the window with published figures for a chosen group: no
 diabetes, type 1 or 2, older or high risk, and pregnancy. each figure links to a
-summary of its source. "met" and "not met" are used only for published targets;
-typical values and suggestions say how the reading compares instead. the group is
-remembered per person, per browser. "my own range" uses the person's range set under "target
-range", which defaults to 63 to 140 mg/dL. none of this is medical advice.
+summary of its source. "met" and "not met" are used only for published consensus
+targets; normative ranges, trial suggestions and inferred bounds say how the
+reading compares instead. the group is remembered per person, per browser. "my
+own range" uses the person's range set under "target range", which defaults to
+63 to 140 mg/dL. none of this is medical advice.
 
 history is kept per sensor and saved to flash after every session, so it
 survives reboots, normal flashing and pairing a new sensor. the log holds about

@@ -10,7 +10,7 @@ mod store;
 mod tags;
 mod web;
 
-pub use feed::{Feed, Logged, Shared};
+pub use feed::{Feed, Logged, MqttCursor, Shared};
 pub use log::{Flash, Log, SECTOR_SIZE};
 pub use people::{Pairing, People, PersonId, KEY_SIZE};
 pub use settings::{MqttConfig, Settings};

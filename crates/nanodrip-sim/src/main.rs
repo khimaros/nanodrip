@@ -8,13 +8,13 @@ use std::fs::File;
 use std::io::{self, BufRead, Seek, SeekFrom, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nanodrip_app::{
-    serve, Feed, Flash, Log, MqttConfig, Pairing, People, SensorId, SensorName, Settings,
-    SECTOR_SIZE,
+    serve, Feed, Flash, Log, MqttConfig, MqttCursor, Pairing, People, SensorId, SensorName,
+    Settings, SECTOR_SIZE,
 };
 use nanodrip_core::{Action, Channel, Session};
 use rand_core::OsRng;
@@ -198,6 +198,8 @@ struct Host {
     session: Option<Session>,
     settings_file: Option<String>,
     saved: People,
+    cursor_file: Option<PathBuf>,
+    saved_cursor: MqttCursor,
     /// the pairing and sensor of the current session.
     pairing: Option<(Pairing, SensorId)>,
     /// sensors that refused a waiting pairing's code.
@@ -218,6 +220,16 @@ impl Host {
                 fs::write(path, people.encode()).expect("write settings file");
             }
             self.saved = people;
+        }
+    }
+
+    fn save_mqtt_cursor(&mut self) {
+        let cursor = self.feed.mqtt_cursor();
+        if *cursor != self.saved_cursor {
+            if let Some(path) = &self.cursor_file {
+                fs::write(path, cursor.encode()).expect("write mqtt cursor");
+            }
+            self.saved_cursor = cursor.clone();
         }
     }
 
@@ -336,13 +348,24 @@ fn start_web(args: &HashMap<String, String>, host: &Host) {
 
 fn main() {
     let args = parse_args();
-    let feed = build_feed(&args);
+    let mut feed = build_feed(&args);
     open_log(&args, &feed);
+    let cursor_file = args
+        .get("history-dir")
+        .map(|dir| Path::new(dir).join("mqtt.cursor"));
+    let saved_cursor = cursor_file
+        .as_ref()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .map(|text| MqttCursor::decode(&text))
+        .unwrap_or_default();
+    feed.load_mqtt_cursor(saved_cursor.clone());
     let mut host = Host {
         feed,
         session: None,
         saved: People::default(),
         settings_file: args.get("settings-file").cloned(),
+        cursor_file,
+        saved_cursor,
         pairing: None,
         tried: Vec::new(),
         last_seen: args.get("last-seen").map(|v| v.parse().expect("last-seen")),
@@ -350,15 +373,24 @@ fn main() {
     };
     start_web(&args, &host);
     for line in io::stdin().lock().lines() {
-        for action in host.dispatch(&line.expect("stdin")) {
+        let line = line.expect("stdin");
+        let actions = host.dispatch(&line);
+        let ended = actions
+            .iter()
+            .any(|action| matches!(action, Action::Disconnect | Action::Fail(_)));
+        for action in actions {
             host.apply(action);
         }
         host.save_history();
         host.save_people();
-        host.feed.flush();
+        if ended || line.trim() == "flush" {
+            host.feed.flush();
+        }
+        host.save_mqtt_cursor();
         println!("ok");
         io::stdout().flush().expect("stdout");
     }
     // changes made over http while no command came in
     host.save_people();
+    host.save_mqtt_cursor();
 }

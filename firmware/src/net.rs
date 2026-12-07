@@ -163,11 +163,12 @@ impl Network {
         }
     }
 
-    /// rejoins after a dropped link; safe to call on every cycle.
+    /// rejoins after a dropped link or lost address; safe to call on every cycle.
     pub fn ensure(&mut self) {
-        if !self.client || self.wifi.is_connected().unwrap_or(false) {
+        if !self.client || self.wifi.is_up().unwrap_or(false) {
             return;
         }
+        let _ = self.wifi.disconnect();
         let _ = self.join();
     }
 }

@@ -57,7 +57,7 @@ def test_reading_is_published_retained(tmp_path, signer, broker):
     assert broker.per_sensor() == [(topic(sensor, "glucose"),
                                 {"sensor": sensor.address.hex(), "clock": 863970,
                                  "time": NOW - 30, "glucose": 143, "state": 6,
-                                 "trend": 1.1, "backfill": False}, True)]
+                                 "trend": 1.1}, True)]
 
 
 def test_each_sensor_has_its_own_topics(tmp_path, signer, broker):
@@ -83,16 +83,100 @@ def test_warmup_is_published_with_null_glucose(tmp_path, signer, broker):
     assert [m[1]["glucose"] for m in broker.per_sensor()] == [None]
 
 
-def test_backfill_is_published_unretained(tmp_path, signer, broker):
+def test_backfill_is_published_in_order_on_glucose_topics(tmp_path, signer, broker):
     Run(Sensor(CODE, signer.public_key()), tmp_path, signer).connect()
-    sensor = Sensor(CODE, bonded=True)
+    sensor = Sensor(CODE, bonded=True, glucose=110, clock=864000, age=30)
     sensor.key = saved_key(tmp_path, sensor.address)
-    sensor.history = [(863000, 101), (863300, 102)]
+    # out of order, and includes a twin of the live reading at 863970
+    sensor.history = [(863370, 102), (863070, 101), (863970, 109)]
     Run(sensor, tmp_path, last_seen=862900, args=mqtt_args(broker.port)).connect()
-    backfill = [m for m in broker.messages if m[0] == topic(sensor, "backfill")]
-    assert [(m[1]["glucose"], m[1]["backfill"], m[2]) for m in backfill] == [
-        (101, True, False), (102, True, False)]
-    assert [m[2] for m in broker.messages if m[0] == topic(sensor, "glucose")] == [True]
+    assert all(not m[0].endswith("/backfill") for m in broker.messages)
+    assert all("backfill" not in m[1] for m in broker.messages)
+    sensor_msgs = [(m[1]["clock"], m[1]["glucose"], m[2]) for m in broker.messages
+                   if m[0] == topic(sensor, "glucose")]
+    person_msgs = [(m[1]["clock"], m[1]["glucose"], m[2]) for m in broker.messages
+                   if m[0] == "nanodrip/kitchen/person/me/glucose"]
+    expected = [(863070, 101, False), (863370, 102, False), (863970, 110, True)]
+    assert sensor_msgs == expected
+    assert person_msgs == expected
+
+
+def test_older_backfill_in_a_later_session_does_not_overwrite_retained(tmp_path, signer, broker):
+    history = ["--history-dir", str(tmp_path / "history")]
+    args = [*mqtt_args(broker.port), *history]
+    first = Sensor(CODE, signer.public_key(), glucose=120, clock=800000, age=0)
+    Run(first, tmp_path, signer, args=args).connect()
+    broker.messages.clear()
+    second = Sensor(CODE, bonded=True, glucose=125, clock=800300, age=0)
+    second.key = saved_key(tmp_path, second.address)
+    second.history = [(750000, 99)]
+    Run(second, tmp_path, args=args).connect()
+    sensor_msgs = [(m[1]["clock"], m[1]["glucose"], m[2]) for m in broker.messages
+                   if m[0] == topic(second, "glucose")]
+    assert sensor_msgs == [(750000, 99, False), (800300, 125, True)]
+
+
+def test_unsent_mqtt_readings_survive_a_restart(tmp_path, signer):
+    history = ["--history-dir", str(tmp_path / "history")]
+    broker = Broker()
+    args = [*mqtt_args(broker.port), *history]
+    first = Sensor(CODE, signer.public_key(), glucose=120, clock=800000, age=0)
+    Run(first, tmp_path, signer, args=args).connect()
+    assert [m[1]["glucose"] for m in broker.per_sensor()] == [120]
+    port = broker.port
+    broker.close()
+
+    # broker is down: two new readings arrive and the device restarts before recovery
+    for clock, glucose in ((800300, 125), (800600, 130)):
+        sensor = Sensor(CODE, bonded=True, glucose=glucose, clock=clock, age=0)
+        sensor.key = saved_key(tmp_path, sensor.address)
+        Run(sensor, tmp_path, args=args).connect()
+
+    broker = Broker(port)
+    run = Run(Sensor(CODE), tmp_path, args=[*args, "--http", "127.0.0.1:0"])
+    assert web_json(run, "/api/status")["mqtt_pending"] == 4
+    run.pump("flush")
+    assert web_json(run, "/api/status")["mqtt_pending"] == 0
+    sensor_msgs = [(m[1]["clock"], m[1]["glucose"], m[2]) for m in broker.per_sensor()]
+    assert sensor_msgs == [(800300, 125, False), (800600, 130, True)]
+    run.close()
+    broker.close()
+
+
+def test_first_reading_during_broker_outage_survives_restart(tmp_path, signer):
+    history = ["--history-dir", str(tmp_path / "history")]
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    args = [*mqtt_args(port), *history]
+    Run(Sensor(CODE, signer.public_key(), glucose=142, clock=800000, age=0),
+        tmp_path, signer, args=args).connect()
+    broker = Broker(port)
+    run = Run(Sensor(CODE), tmp_path, args=[*args, "--http", "127.0.0.1:0"])
+    assert web_json(run, "/api/status")["mqtt_pending"] == 2
+    run.pump("flush")
+    assert [(m[1]["clock"], m[1]["glucose"], m[2]) for m in broker.per_sensor()] == [
+        (800000, 142, True)]
+    run.close()
+    broker.close()
+
+
+def test_pre_existing_history_is_not_replayed_when_broker_is_enabled(tmp_path, signer, broker):
+    history = ["--history-dir", str(tmp_path / "history")]
+    Run(Sensor(CODE, signer.public_key(), glucose=111, clock=800000, age=0),
+        tmp_path, signer, args=history).connect()
+    args = [*mqtt_args(broker.port), *history, "--http", "127.0.0.1:0"]
+    run = Run(Sensor(CODE), tmp_path, args=args)
+    assert web_json(run, "/api/status")["mqtt_pending"] == 0
+    run.pump("flush")
+    assert broker.messages == []
+    sensor = Sensor(CODE, bonded=True, glucose=122, clock=800300, age=0)
+    sensor.key = saved_key(tmp_path, sensor.address)
+    run.sensor = sensor
+    run.session()
+    assert [(m[1]["clock"], m[1]["glucose"], m[2]) for m in broker.per_sensor()] == [
+        (800300, 122, True)]
+    run.close()
 
 
 def test_broker_outage_delivers_after_recovery(tmp_path, signer):
@@ -209,7 +293,8 @@ def test_index_carries_the_logo_files(tmp_path):
 def test_index_cites_every_target_source(tmp_path):
     run = Run(Sensor(CODE), tmp_path, args=["--http", "127.0.0.1:0"])
     page = web(run, "/")[2].decode("ascii")
-    for source in ("10.2337/dci19-0028", "PMC7296129", "bmjdrc-2023-003989", "dc23-2149"):
+    for source in ("10.2337/dci19-0028", "PMC7296129", "bmjdrc-2023-003989", "dc23-2149",
+                   "dc25-0452", "dc23-1581", "1932296818822496"):
         assert source in page
     run.close()
 

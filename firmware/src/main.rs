@@ -88,7 +88,7 @@ fn main() -> Result<()> {
     )?;
     let _sntp = EspSntp::new_default()?;
 
-    let feed = Feed::new(DEVICE);
+    let mut feed = Feed::new(DEVICE);
     *feed.shared().settings.lock().unwrap() = saved.clone();
     let mut log = Log::new(Box::new(LogFlash::find(LOG_PARTITION)?) as Box<dyn Flash + Send>);
     let shared = feed.shared();
@@ -98,6 +98,8 @@ fn main() -> Result<()> {
     log::info!("{} of {} readings", store.len(), store.capacity());
     drop(store);
     shared.attach_log(log);
+    let mqtt_cursor = persist.load_mqtt_cursor();
+    feed.load_mqtt_cursor(mqtt_cursor.clone());
     let tag_flash = LogFlash::find(TAG_PARTITION)?;
     shared.tags.lock().unwrap().attach(Box::new(tag_flash))?;
 
@@ -108,5 +110,13 @@ fn main() -> Result<()> {
     log::info!("nanodrip started as {DEVICE}");
     ble::start_watchdog()?;
 
-    Radio::new(BLEDevice::take(), feed, persist, network, saved).run()
+    Radio::new(
+        BLEDevice::take(),
+        feed,
+        persist,
+        network,
+        saved,
+        mqtt_cursor,
+    )
+    .run()
 }

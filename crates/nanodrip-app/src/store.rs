@@ -8,7 +8,7 @@ use nanodrip_core::{BACKFILL_GAP_SECONDS, BACKFILL_WINDOW_SECONDS};
 /// what fits in 60 KB, for boards with no PSRAM to measure.
 const DEFAULT_CAPACITY: usize = 20_000;
 /// live and backfilled copies of one measurement land this close together.
-const DUPLICATE_WINDOW_SECONDS: u32 = 120;
+pub(crate) const DUPLICATE_WINDOW_SECONDS: u32 = 120;
 const READING_SECONDS: u32 = 300;
 const MAX_READING_SPAN_SECONDS: u32 = 900;
 /// a week, so history is many small allocations rather than one that must be
@@ -83,6 +83,20 @@ impl Entry {
             self.state,
             optional(self.trend),
             self.backfill,
+        )
+    }
+
+    /// json payload for mqtt: omits whether a reading came from backfill so
+    /// recovered readings look the same as live ones.
+    pub fn to_mqtt_json(&self) -> String {
+        format!(
+            r#"{{"sensor":"{}","clock":{},"time":{},"glucose":{},"state":{},"trend":{}}}"#,
+            hex_id(&self.sensor),
+            self.clock,
+            optional(self.time),
+            optional(self.glucose),
+            self.state,
+            optional(self.trend),
         )
     }
 
@@ -440,6 +454,20 @@ impl Store {
 
     pub fn latest_clock(&self, id: &SensorId) -> Option<u32> {
         self.sensor(id)?.last_clock()
+    }
+
+    /// every reading of `id` strictly newer than `after`, in clock order.
+    pub fn entries_after(&self, id: &SensorId, after: u32) -> Vec<Entry> {
+        let Some(sensor) = self.sensor(id) else {
+            return Vec::new();
+        };
+        let Some(start) = after.checked_add(1) else {
+            return Vec::new();
+        };
+        sensor
+            .iter_from(start)
+            .map(|(clock, cell)| self.decode(sensor, clock, cell))
+            .collect()
     }
 
     /// the oldest reading of a sensor, while there is still room for older ones.
