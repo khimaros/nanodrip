@@ -242,14 +242,35 @@ encrypts the link before using control because Android does that implicitly.
 - POST routes need an `x-nanodrip` header, which cross-origin pages cannot send
   without a preflight. this stops CSRF, it is not authentication.
 - Nightscout v1 upload endpoints (`/api/v1/status[.json]`,
-  `/api/v1/experiments/test`, `POST /api/v1/entries[.json]`, and
-  `POST /api/v1/devicestatus[.json]`) let phone collectors such as xDrip4iOS
-  push readings directly to nanodrip. each person may set their own API secret,
-  stored only as its SHA-1 hex digest in the `people` NVS blob so the `api-secret`
-  header uniquely identifies the owner. uploaded readings are stored under a
-  synthetic per-person sensor ID (`NS000000<person>`) with a fixed base epoch
-  (`1_600_000_000`) so older backfilled timestamps never underflow the `u32`
-  sensor clock, then saved to flash and queued for MQTT like BLE readings.
+  `/api/v1/experiments/test`, `GET`/`POST /api/v1/treatments[.json]`,
+  `POST /api/v1/entries[.json]`, and `POST /api/v1/devicestatus[.json]`) let
+  phone collectors such as xDrip4iOS push readings directly to nanodrip.
+  `GET /api/v1/entries[.json]` stays disabled (`404`) so the upload surface is
+  write-only. each person may set their own API secret, stored only as its
+  SHA-1 hex digest in the `people` NVS blob (or `people.tsv`) so the
+  `api-secret` header uniquely identifies the owner. uploaded readings are
+  sorted chronologically, given a trailing 15 minute OLS slope in mg/dL per
+  minute (rounded to 0.1, clamped to +/-5.0, falling back to Nightscout
+  direction arrows when fewer than two readings exist in the window), and
+  stored under a synthetic per-person sensor ID (`NS000000<person>`) with a
+  fixed base epoch (`1_600_000_000`) so older backfilled timestamps never
+  underflow the `u32` sensor clock.
+- `crates/nanodrip-analytics` holds the shared pure-Rust glucose analytics
+  (15 minute OLS slope, nighttime compression-low detection, 30 minute ridge and
+  line-outcome forecasts, and GRI). `crates/nanodrip-wasm` compiles it to
+  `wasm32-unknown-unknown` and `crates/nanodrip-app/build.rs` embeds it into
+  the gzipped single-page UI so browser and server compute identical heuristics
+  from one implementation.
+- `crates/nanodrip-server` runs `nanodrip-app` natively on Linux without BLE,
+  using file-backed flash rings (`log.bin`, `tags.bin`) and atomic text files
+  (`people.tsv`, `mqtt.tsv`, `mqtt.cursor`, `vm.cursor`, `dismissed.tsv`) in
+  `--data-dir`. it supports separate UI and write-only Nightscout listeners
+  (`--ui-listen`, `--nightscout-listen`), sets `ble: false` in `/api/status`
+  so the UI hides hardware-only forms, runs DST-accurate compression-low
+  auto-tagging via `TZ` / `localtime_r`, and pushes clean readings (excluding
+  first-day BLE readings, `unreliable` stretches, and unusable states) directly
+  to VictoriaMetrics and optionally VictoriaLogs, retroactively resyncing a
+  person's series whenever an `unreliable` stretch is added or removed.
 - certificates are not distributed with nanodrip. `tools/import_keys.py` reads
   them from xDrip's public setup QR code and sends them to the device.
 - ESP-IDF with NimBLE rather than a bare metal stack: WiFi, BLE bonding and

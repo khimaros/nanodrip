@@ -50,7 +50,7 @@ import-keys:
 .PHONY: import-keys
 
 test-e2e:
-	cargo build --bin nanodrip-sim
+	cargo build --bin nanodrip-sim --bin nanodrip-server
 	uv run pytest
 .PHONY: test-e2e
 

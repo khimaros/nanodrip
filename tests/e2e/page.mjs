@@ -30,7 +30,8 @@ const document = new Proxy({getElementById: element}, {
   get: (target, key) => key in target ? target[key] : stub[key],
 })
 const builtins = {console, Math, JSON, Date, Number, String, Array, Object, Promise, Map, Set, Symbol, Boolean,
-  RegExp, Error, Infinity, NaN, isFinite, parseFloat, parseInt, URLSearchParams, Intl, localStorage, document}
+  RegExp, Error, Infinity, NaN, isFinite, parseFloat, parseInt, URLSearchParams, Intl, localStorage, document,
+  WebAssembly, Uint8Array, Float64Array, atob}
 const context = vm.createContext(new Proxy(builtins, {
   has: () => true,
   get: (target, key) => key in target ? target[key] : stub,

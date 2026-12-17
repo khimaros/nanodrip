@@ -100,20 +100,76 @@ def test_duplicate_secret_for_another_person_is_refused(tmp_path):
 def test_upload_entries_stores_readings_and_maps_directions(tmp_path, path):
     run = start(tmp_path)
     assert post_form(run, "/api/nightscout", {"person": 0, "secret": SECRET_A}) == 200
+    # spaced more than 15 minutes apart so each reading falls back to its direction arrow
     entries = [
-        {"type": "sgv", "sgv": 112, "date": (NOW - 600) * 1000, "direction": "FortyFiveUp",
+        {"type": "sgv", "sgv": 112, "date": (NOW - 3600) * 1000, "direction": "FortyFiveUp",
          "device": "xDrip4iOS", "extra": {"nested": [1, 2]}},
-        {"type": "sgv", "sgv": 124.0, "date": float((NOW - 300) * 1000), "direction": "Flat"},
+        {"type": "sgv", "sgv": 124.0, "date": float((NOW - 1800) * 1000), "direction": "Flat"},
         {"type": "cal", "slope": 1000, "date": NOW * 1000},
         {"type": "sgv", "sgv": 135, "date": NOW * 1000, "direction": "SingleDown"},
     ]
     assert post_ns(run, path, entries)[0] == 200
     rows = get_json(run, "/api/readings?person=0")
     assert [(r["time"], r["glucose"], r["state"], r["trend"]) for r in rows] == [
-        (NOW - 600, 112, 6, 1.5),
-        (NOW - 300, 124, 6, 0.0),
+        (NOW - 3600, 112, 6, 1.5),
+        (NOW - 1800, 124, 6, 0.0),
         (NOW, 135, 6, -2.5),
     ]
+    run.close()
+
+
+def test_consecutive_flat_nightscout_uploads_compute_15m_ols_trend(tmp_path):
+    run = start(tmp_path)
+    assert post_form(run, "/api/nightscout", {"person": 0, "secret": SECRET_A}) == 200
+    # rising +0.4 mg/dL/min (+2 mg/dL per 5 min): nightscout marks all of these "Flat",
+    # sent out of order as a backfill batch.
+    entries = [
+        {"type": "sgv", "sgv": 106, "date": NOW * 1000, "direction": "Flat"},
+        {"type": "sgv", "sgv": 100, "date": (NOW - 900) * 1000, "direction": "Flat"},
+        {"type": "sgv", "sgv": 104, "date": (NOW - 300) * 1000, "direction": "Flat"},
+        {"type": "sgv", "sgv": 102, "date": (NOW - 600) * 1000, "direction": "Flat"},
+    ]
+    assert post_ns(run, "/api/v1/entries.json", entries)[0] == 200
+    rows = get_json(run, "/api/readings?person=0")
+    assert [(r["time"], r["glucose"], r["trend"]) for r in rows] == [
+        (NOW - 900, 100, 0.0),
+        (NOW - 600, 102, 0.4),
+        (NOW - 300, 104, 0.4),
+        (NOW, 106, 0.4),
+    ]
+    run.close()
+
+
+def test_treatments_and_write_only_entries_and_chunked_upload(tmp_path):
+    run = start(tmp_path)
+    assert post_form(run, "/api/nightscout", {"person": 0, "secret": SECRET_A}) == 200
+    for path in ("/api/v1/treatments", "/api/v1/treatments.json"):
+        assert request(run, "GET", path)[0] == 401
+        assert get_json(run, f"{path}?find%5Bcreated_at%5D%5B$gte%5D=2026-01-01",
+                        headers={"api-secret": sha1(SECRET_A)}) == []
+        assert post_ns(run, path, [{"eventType": "Note"}], secret=None)[0] == 401
+        assert post_ns(run, path, [{"eventType": "Note"}])[0] == 200
+
+    # send a chunked transfer-encoding POST to /api/v1/entries.json with NOT COMPUTABLE direction
+    payload = json.dumps([
+        {"type": "sgv", "sgv": 118, "date": NOW * 1000, "direction": "NOT COMPUTABLE"},
+    ]).encode()
+    conn = http.client.HTTPConnection("127.0.0.1", run.http_port, timeout=5)
+    conn.putrequest("POST", "/api/v1/entries.json")
+    conn.putheader("content-type", "application/json")
+    conn.putheader("api-secret", sha1(SECRET_A))
+    conn.putheader("transfer-encoding", "chunked")
+    conn.endheaders()
+    conn.send(f"{len(payload):x}\r\n".encode() + payload + b"\r\n0\r\n\r\n")
+    resp = conn.getresponse()
+    assert resp.status == 200
+    resp.read()
+
+    # GET /api/v1/entries stays disabled (404) so the upload surface is write-only
+    assert request(run, "GET", "/api/v1/entries", headers={"api-secret": sha1(SECRET_A)})[0] == 404
+    assert request(run, "GET", "/api/v1/entries.json", headers={"api-secret": sha1(SECRET_A)})[0] == 404
+    rows = get_json(run, "/api/readings?person=0")
+    assert [(r["time"], r["glucose"], r["trend"]) for r in rows] == [(NOW, 118, None)]
     run.close()
 
 

@@ -8,6 +8,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nanodrip_analytics::{ols_trend, OLS_WINDOW_SECONDS};
+
 use crate::feed::{Ingested, Shared, MIN_VALID_UNIX};
 use crate::nightscout::{parse_entries, sensor_id, NIGHTSCOUT_BASE, NIGHTSCOUT_NAME};
 use crate::people::{sensor_from_hex, People, PersonId};
@@ -15,7 +17,7 @@ use crate::settings::Settings;
 use crate::store::{hex_id, name_text, Entry, SensorId, Store};
 use crate::tags::{clean_name, Kind, Tag};
 
-const INDEX: &str = include_str!("index.html");
+const INDEX: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
 const INDEX_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
 const INDEX_ETAG: &str = include_str!(concat!(env!("OUT_DIR"), "/index.etag"));
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -36,9 +38,15 @@ const DEFAULT_SUMMARY_HOURS: u32 = 24;
 const MAX_SUMMARY_HOURS: usize = 168;
 const SECONDS_PER_HOUR: u32 = 3600;
 /// holds the request buffers and the rendered reading history.
+#[cfg(target_os = "espidf")]
 const CONNECTION_STACK: usize = 8192;
+#[cfg(not(target_os = "espidf"))]
+const CONNECTION_STACK: usize = 256 * 1024;
 /// fits hex certificate uploads and multi-hour nightscout entry batches.
+#[cfg(target_os = "espidf")]
 const MAX_REQUEST: usize = 65536;
+#[cfg(not(target_os = "espidf"))]
+const MAX_REQUEST: usize = 4 * 1024 * 1024;
 /// browsers cannot add this header cross-origin without a preflight we never
 /// answer, which keeps other sites from changing the pairing.
 const GUARD_HEADER: &str = "x-nanodrip:";
@@ -270,12 +278,13 @@ fn status_json(shared: &Shared) -> String {
         };
     format!(
         concat!(
-            r#"{{"device":{},"latest":{},"count":{},"capacity":{},"free_memory":{},"free_internal":{},"#,
+            r#"{{"device":{},"ble":{},"latest":{},"count":{},"capacity":{},"free_memory":{},"free_internal":{},"#,
             r#""sensors":[{}],"people":[{}],"mqtt_pending":{},"#,
             r#""paired":{},"certificates":{},"wifi_ssid":{},"last_error":{},"#,
             r#""target_low":{},"target_high":{},"mqtt_broker":{},"tag_revision":{}}}"#
         ),
         json_string(&shared.device),
+        shared.ble.load(Ordering::Relaxed),
         latest,
         store.len(),
         store.capacity(),
@@ -473,31 +482,42 @@ fn post_forget(body: &str, shared: &Shared) -> Response {
 }
 
 fn route_post(path: &str, body: &str, shared: &Shared) -> Response {
-    match path {
-        "/api/tag" => return post_tag(body, shared),
-        "/api/tag/remove" => return post_tag_removal(body, shared),
-        "/api/forget" => return post_forget(body, shared),
-        _ => {}
+    let response = match path {
+        "/api/tag" => post_tag(body, shared),
+        "/api/tag/remove" => post_tag_removal(body, shared),
+        "/api/forget" => post_forget(body, shared),
+        _ => {
+            let person = person_field(body, shared);
+            let mut settings = shared.settings.lock().unwrap();
+            let people = &mut settings.people;
+            match (path, person) {
+                ("/api/person", _) => applied(post_person(body, people)),
+                ("/api/assign", Some(person)) => {
+                    let sensor = sensor_from_hex(&form_value(body, "sensor"));
+                    applied(sensor.is_some_and(|sensor| people.assign(sensor, person)))
+                }
+                ("/api/pair", Some(person)) => {
+                    applied(people.pair(person, &form_value(body, "code")))
+                }
+                ("/api/target", Some(person)) => applied(people.set_target(
+                    person,
+                    &form_value(body, "low"),
+                    &form_value(body, "high"),
+                )),
+                ("/api/nightscout", Some(person)) => {
+                    applied(people.set_nightscout_secret(person, &form_value(body, "secret")))
+                }
+                ("/api/assign" | "/api/pair" | "/api/target" | "/api/nightscout", None) => {
+                    applied(false)
+                }
+                _ => route_settings(path, body, &mut settings),
+            }
+        }
+    };
+    if response.status == "200 OK" {
+        shared.notify_change();
     }
-    let person = person_field(body, shared);
-    let mut settings = shared.settings.lock().unwrap();
-    let people = &mut settings.people;
-    match (path, person) {
-        ("/api/person", _) => applied(post_person(body, people)),
-        ("/api/assign", Some(person)) => {
-            let sensor = sensor_from_hex(&form_value(body, "sensor"));
-            applied(sensor.is_some_and(|sensor| people.assign(sensor, person)))
-        }
-        ("/api/pair", Some(person)) => applied(people.pair(person, &form_value(body, "code"))),
-        ("/api/target", Some(person)) => {
-            applied(people.set_target(person, &form_value(body, "low"), &form_value(body, "high")))
-        }
-        ("/api/nightscout", Some(person)) => {
-            applied(people.set_nightscout_secret(person, &form_value(body, "secret")))
-        }
-        ("/api/assign" | "/api/pair" | "/api/target" | "/api/nightscout", None) => applied(false),
-        _ => route_settings(path, body, &mut settings),
-    }
+    response
 }
 
 fn nightscout_person(request: &Request, shared: &Shared) -> Option<PersonId> {
@@ -511,10 +531,11 @@ fn nightscout_person(request: &Request, shared: &Shared) -> Option<PersonId> {
 }
 
 fn ingest_nightscout(body: &str, person: PersonId, shared: &Shared) -> Response {
-    let Ok(entries) = parse_entries(body, person) else {
+    let Ok(mut entries) = parse_entries(body, person) else {
         return text("400 Bad Request", "invalid json\n");
     };
     if !entries.is_empty() {
+        entries.sort_unstable_by_key(|entry| (entry.instant(), entry.clock));
         let id = sensor_id(person);
         let mut added = Vec::new();
         {
@@ -523,7 +544,24 @@ fn ingest_nightscout(body: &str, person: PersonId, shared: &Shared) -> Response 
             let mut history = shared.log.lock().unwrap();
             store.identify(id, NIGHTSCOUT_NAME, NIGHTSCOUT_BASE);
             settings.people.assign(id, person);
-            for entry in entries {
+            let owned: Vec<SensorId> = store
+                .sensors()
+                .into_iter()
+                .filter(|s| settings.people.owner(&s.id) == person)
+                .map(|s| s.id)
+                .collect();
+            for mut entry in entries {
+                if let (Some(time), Some(glucose)) = (entry.time, entry.glucose) {
+                    let mut window = store.window_points(
+                        &owned,
+                        time.saturating_sub(OLS_WINDOW_SECONDS),
+                        time.saturating_sub(1),
+                    );
+                    window.push((time, f64::from(glucose)));
+                    if let Some(slope) = ols_trend(&window, OLS_WINDOW_SECONDS) {
+                        entry.trend = Some(slope);
+                    }
+                }
                 let prior = store.latest_clock(&id);
                 if store.insert(&entry) {
                     if history.ring.is_some() {
@@ -535,7 +573,12 @@ fn ingest_nightscout(body: &str, person: PersonId, shared: &Shared) -> Response 
         }
         let _ = shared.save_history();
         if !added.is_empty() {
+            if shared.track_recent.load(Ordering::Relaxed) {
+                let mut recent = shared.recent.lock().unwrap();
+                recent.extend(added.iter().map(|item| item.entry.clone()));
+            }
             shared.ingested.lock().unwrap().extend(added);
+            shared.notify_change();
         }
     }
     json(Body::Text("[]".to_string()))
@@ -550,6 +593,13 @@ fn route_nightscout(request: &Request, path: &str, shared: &Shared) -> Response 
         ("GET", "/api/v1/experiments/test") => {
             if nightscout_person(request, shared).is_some() {
                 json(Body::Text(r#"{"status":200}"#.to_string()))
+            } else {
+                text("401 Unauthorized", "unauthorized\n")
+            }
+        }
+        ("GET" | "POST", "/api/v1/treatments" | "/api/v1/treatments.json") => {
+            if nightscout_person(request, shared).is_some() {
+                json(Body::Text("[]".to_string()))
             } else {
                 text("401 Unauthorized", "unauthorized\n")
             }
@@ -591,13 +641,16 @@ fn route_settings(path: &str, body: &str, settings: &mut Settings) -> Response {
     }
 }
 
-fn route(request: &Request, shared: &Shared) -> Response {
+fn route(request: &Request, shared: &Shared, nightscout_only: bool) -> Response {
     let (path, query) = request
         .target
         .split_once('?')
         .unwrap_or((&request.target, ""));
     if path.starts_with("/api/v1/") {
         return route_nightscout(request, path, shared);
+    }
+    if nightscout_only {
+        return text("404 Not Found", "not found\n");
     }
     if request.method == "POST" && path.starts_with("/api/") {
         return if request.guarded {
@@ -668,9 +721,46 @@ fn etag_matches(header: &str, etag: &str) -> bool {
     })
 }
 
-fn parse_request(data: &[u8], end: usize) -> Option<Request> {
-    let head = std::str::from_utf8(&data[..end]).ok()?;
-    let body = String::from_utf8(data[end..].to_vec()).ok()?;
+fn is_chunked(head: &str) -> bool {
+    header_value(head, "transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+}
+
+fn decode_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    loop {
+        let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let line = std::str::from_utf8(&raw[pos..pos + rel]).map_err(|_| ())?;
+        let hex = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16).map_err(|_| ())?;
+        let data_start = pos + rel + 2;
+        if size == 0 {
+            if raw[data_start..].starts_with(b"\r\n") {
+                return Ok(Some(out));
+            }
+            if raw[data_start..].windows(4).any(|w| w == HEAD_END) {
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
+        let data_end = data_start.checked_add(size).ok_or(())?;
+        let next = data_end.checked_add(2).ok_or(())?;
+        if raw.len() < next {
+            return Ok(None);
+        }
+        if &raw[data_end..next] != b"\r\n" {
+            return Err(());
+        }
+        out.extend_from_slice(&raw[data_start..data_end]);
+        pos = next;
+    }
+}
+
+fn parse_request(head: &str, body: Vec<u8>) -> Option<Request> {
+    let body = String::from_utf8(body).ok()?;
     let mut parts = head.split_whitespace();
     let guarded = head
         .lines()
@@ -697,8 +787,15 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     while data.len() < MAX_REQUEST && Instant::now() < deadline {
         if let Some(end) = head_end(&data) {
             let head = std::str::from_utf8(&data[..end]).ok()?;
-            if data.len() >= end + content_length(head) {
-                return parse_request(&data, end);
+            if is_chunked(head) {
+                if let Some(body) = decode_chunked(&data[end..]).ok()? {
+                    return parse_request(head, body);
+                }
+            } else {
+                let expected = content_length(head);
+                if data.len() >= end + expected {
+                    return parse_request(head, data[end..end + expected].to_vec());
+                }
             }
         }
         let size = stream.read(&mut chunk).ok()?;
@@ -728,13 +825,18 @@ impl Drop for Download<'_> {
     }
 }
 
-fn handle(mut stream: TcpStream, shared: &Shared, downloads: &AtomicUsize) -> std::io::Result<()> {
+fn handle(
+    mut stream: TcpStream,
+    shared: &Shared,
+    downloads: &AtomicUsize,
+    nightscout_only: bool,
+) -> std::io::Result<()> {
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let Some(request) = read_request(&mut stream) else {
         return Ok(());
     };
-    let response = route(&request, shared);
+    let response = route(&request, shared, nightscout_only);
     let download = matches!(response.body, Body::Readings(..)).then(|| Download::take(downloads));
     if let Some(None) = download {
         return write_body(&mut stream, BUSY, TEXT, "busy, try again\n");
@@ -895,10 +997,10 @@ impl Drop for Busy<'_> {
 }
 
 impl Pool {
-    fn new() -> Self {
+    fn new(capacity: usize) -> Self {
         Self {
             state: Mutex::new(PoolState {
-                queue: VecDeque::with_capacity(MAX_CONNECTIONS),
+                queue: VecDeque::with_capacity(capacity),
                 busy: 0,
             }),
             wake: Condvar::new(),
@@ -927,15 +1029,16 @@ impl Pool {
     }
 }
 
-/// answers requests forever; run this on its own thread. a fixed pool of
-/// worker threads handles connections so a silent one, like a browser's
-/// speculative socket, cannot hold up the rest and no thread is spawned per
-/// request. past the limit, connections are dropped to protect the heap.
-pub fn serve(listener: TcpListener, shared: Arc<Shared>) {
-    let pool = Arc::new(Pool::new());
+fn serve_mode(
+    listener: TcpListener,
+    shared: Arc<Shared>,
+    max_workers: usize,
+    nightscout_only: bool,
+) {
+    let pool = Arc::new(Pool::new(max_workers));
     let downloads = Arc::new(AtomicUsize::new(0));
     let mut workers = 0;
-    for _ in 0..MAX_CONNECTIONS {
+    for _ in 0..max_workers {
         let (worker_pool, worker_shared, worker_downloads) = (
             Arc::clone(&pool),
             Arc::clone(&shared),
@@ -945,7 +1048,7 @@ pub fn serve(listener: TcpListener, shared: Arc<Shared>) {
             .stack_size(CONNECTION_STACK)
             .spawn(move || loop {
                 let (_busy, stream) = worker_pool.take();
-                let _ = handle(stream, &worker_shared, &worker_downloads);
+                let _ = handle(stream, &worker_shared, &worker_downloads, nightscout_only);
             });
         if spawned.is_ok() {
             workers += 1;
@@ -957,9 +1060,34 @@ pub fn serve(listener: TcpListener, shared: Arc<Shared>) {
             continue;
         };
         if workers == 0 {
-            let _ = handle(stream, &shared, &downloads);
+            let _ = handle(stream, &shared, &downloads, nightscout_only);
         } else {
             pool.push(stream, workers);
         }
     }
+}
+
+/// answers requests forever; run this on its own thread. a fixed pool of
+/// worker threads handles connections so a silent one, like a browser's
+/// speculative socket, cannot hold up the rest and no thread is spawned per
+/// request. past the limit, connections are dropped to protect the heap.
+pub fn serve(listener: TcpListener, shared: Arc<Shared>) {
+    serve_mode(listener, shared, MAX_CONNECTIONS, false);
+}
+
+/// answers requests with a custom worker pool size, optionally restricted to
+/// write-only nightscout `/api/v1/` endpoints.
+pub fn serve_sized(
+    listener: TcpListener,
+    shared: Arc<Shared>,
+    workers: usize,
+    nightscout_only: bool,
+) {
+    serve_mode(listener, shared, workers.max(1), nightscout_only);
+}
+
+/// serves only the write-only nightscout `/api/v1/` endpoints on a separate
+/// listener; every other path returns 404.
+pub fn serve_nightscout(listener: TcpListener, shared: Arc<Shared>) {
+    serve_mode(listener, shared, MAX_CONNECTIONS, true);
 }

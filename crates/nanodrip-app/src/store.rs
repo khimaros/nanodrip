@@ -470,6 +470,47 @@ impl Store {
             .collect()
     }
 
+    /// all readings across `sensors`, ordered by timeline instant then clock.
+    pub fn person_entries(&self, sensors: &[SensorId]) -> Vec<Entry> {
+        let mut out = Vec::new();
+        for sensor in self.selected(Some(sensors)) {
+            out.extend(
+                sensor
+                    .iter_from(0)
+                    .map(|(clock, cell)| self.decode(sensor, clock, cell)),
+            );
+        }
+        out.sort_unstable_by_key(|entry| (entry.instant(), entry.clock));
+        out
+    }
+
+    /// usable timed glucose points in `[start, end]` across `sensors`, sorted by time.
+    pub fn window_points(&self, sensors: &[SensorId], start: u64, end: u64) -> Vec<(u64, f64)> {
+        let mut points = Vec::new();
+        for sensor in self.selected(Some(sensors)) {
+            if sensor.base == NO_TIME {
+                continue;
+            }
+            let first = start
+                .saturating_sub(u64::from(sensor.base))
+                .min(u64::from(u32::MAX)) as u32;
+            for (clock, cell) in sensor.iter_from(first) {
+                let instant = sensor.instant(clock);
+                if instant > end {
+                    break;
+                }
+                let entry = self.decode(sensor, clock, cell);
+                if matches!(entry.state, 6 | 7) {
+                    if let Some(glucose) = entry.glucose {
+                        points.push((instant, f64::from(glucose)));
+                    }
+                }
+            }
+        }
+        points.sort_unstable_by_key(|&(time, _)| time);
+        points
+    }
+
     /// the oldest reading of a sensor, while there is still room for older ones.
     pub fn oldest(&self, id: &SensorId) -> Option<u32> {
         let room = self.len < self.capacity;

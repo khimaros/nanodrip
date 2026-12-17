@@ -203,9 +203,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "nanodrip-analytics"
+version = "0.1.0"
+
+[[package]]
 name = "nanodrip-app"
 version = "0.1.0"
 dependencies = [
+ "nanodrip-analytics",
  "nanodrip-core",
 ]
 
@@ -220,12 +225,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanodrip-server"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nanodrip-analytics",
+ "nanodrip-app",
+]
+
+[[package]]
 name = "nanodrip-sim"
 version = "0.1.0"
 dependencies = [
  "nanodrip-app",
  "nanodrip-core",
  "rand_core",
+]
+
+[[package]]
+name = "nanodrip-wasm"
+version = "0.1.0"
+dependencies = [
+ "nanodrip-analytics",
 ]
 
 [[package]]

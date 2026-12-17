@@ -1,0 +1,12 @@
+[package]
+name = "nanodrip-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nanodrip-analytics = { path = "../nanodrip-analytics" }

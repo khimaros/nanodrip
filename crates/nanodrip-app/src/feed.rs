@@ -1,7 +1,8 @@
 //! turns session results into history and queued mqtt messages.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use nanodrip_core::{BackfillRecord, Reading};
 
@@ -25,6 +26,14 @@ pub struct HistoryLog {
     pub(crate) unsaved: Vec<Entry>,
 }
 
+impl HistoryLog {
+    pub fn record(&mut self, entry: Entry) {
+        if self.ring.is_some() {
+            self.unsaved.push(entry);
+        }
+    }
+}
+
 /// a reading accepted over http (such as nightscout upload) waiting to be
 /// picked up by the mqtt feed, with the sensor's prior newest clock so cursor
 /// seeding works the same as for ble sessions.
@@ -37,10 +46,14 @@ pub(crate) struct Ingested {
 #[derive(Default)]
 pub struct Shared {
     pub device: String,
+    pub ble: AtomicBool,
+    pub track_recent: AtomicBool,
     pub store: Mutex<Store>,
     pub log: Mutex<HistoryLog>,
     pub tags: Mutex<Tags>,
     pub(crate) ingested: Mutex<Vec<Ingested>>,
+    pub(crate) recent: Mutex<Vec<Entry>>,
+    changes: (Mutex<u64>, Condvar),
     pub history_epoch: AtomicUsize,
     pub pending: AtomicUsize,
     pub free_memory: AtomicUsize,
@@ -50,6 +63,25 @@ pub struct Shared {
 }
 
 impl Shared {
+    pub fn notify_change(&self) {
+        let mut seq = self.changes.0.lock().unwrap();
+        *seq = seq.wrapping_add(1);
+        self.changes.1.notify_all();
+    }
+
+    pub fn wait_change(&self, seen: u64, timeout: Duration) -> u64 {
+        let seq = self.changes.0.lock().unwrap();
+        if *seq != seen {
+            return *seq;
+        }
+        let (seq, _) = self.changes.1.wait_timeout(seq, timeout).unwrap();
+        *seq
+    }
+
+    pub fn take_recent(&self) -> Vec<Entry> {
+        self.recent.lock().unwrap().drain(..).collect()
+    }
+
     pub fn attach_log(&self, log: Log<Box<dyn Flash + Send>>) {
         self.log.lock().unwrap().ring = Some(log);
     }
@@ -106,12 +138,16 @@ impl MqttCursor {
         }
     }
 
-    fn advance(&mut self, sensor: SensorId, clock: u32) {
+    pub fn advance(&mut self, sensor: SensorId, clock: u32) {
         if let Some((_, held)) = self.sensors.iter_mut().find(|(id, _)| *id == sensor) {
             *held = (*held).max(clock);
         } else {
             self.sensors.push((sensor, clock));
         }
+    }
+
+    pub fn sensors(&self) -> &[(SensorId, u32)] {
+        &self.sensors
     }
 
     fn retain_sensors(&mut self, known: &[SensorId]) {
@@ -159,6 +195,7 @@ impl Feed {
     pub fn new(device: &str) -> Self {
         let shared = Shared {
             device: device.to_string(),
+            ble: AtomicBool::new(true),
             ..Shared::default()
         };
         Self {

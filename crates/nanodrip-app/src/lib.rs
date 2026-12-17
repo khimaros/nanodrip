@@ -13,8 +13,9 @@ mod web;
 
 pub use feed::{Feed, Logged, MqttCursor, Shared};
 pub use log::{Flash, Log, SECTOR_SIZE};
-pub use people::{Pairing, People, PersonId, KEY_SIZE};
+pub use nightscout::{sensor_id as nightscout_sensor_id, NIGHTSCOUT_BASE, NIGHTSCOUT_NAME};
+pub use people::{sensor_from_hex, Pairing, People, PersonId, KEY_SIZE};
 pub use settings::{MqttConfig, Settings};
-pub use store::{Entry, SensorId, SensorName, Store};
-pub use tags::Tags;
-pub use web::serve;
+pub use store::{hex_id, name_text, Entry, SensorId, SensorInfo, SensorName, Store};
+pub use tags::{clean_name, Kind, Tag, Tags};
+pub use web::{serve, serve_nightscout, serve_sized};

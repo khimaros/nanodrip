@@ -127,10 +127,48 @@ can push readings directly to nanodrip instead of pairing the sensor with the
 ESP32. set a unique API secret for each person under "people and sensors" (or
 `NANODRIP_NIGHTSCOUT_SECRET` for the first person at build time), then point the
 app's Nightscout URL at nanodrip with that person's secret. the `api-secret`
-SHA-1 header routes incoming readings to that person's history and MQTT feed.
-iOS apps typically require HTTPS for Nightscout URLs, so put an HTTPS reverse
-proxy (such as Caddy or Tailscale Serve) in front of nanodrip when uploading
-from an iPhone.
+SHA-1 header routes incoming readings to that person's history and MQTT feed,
+computing a continuous 15 minute OLS trend from recent readings (falling back
+to Nightscout's direction arrow when fewer than two readings exist in the
+window). iOS apps typically require HTTPS for Nightscout URLs, so put an HTTPS
+reverse proxy in front of nanodrip when uploading from an iPhone.
+
+## Linux server (`nanodrip-server`)
+
+nanodrip can also run natively on Linux without BLE or an ESP32, using
+Nightscout uploads for ingestion while keeping the full web UI, file-backed
+history and tags, compression-low auto-exclusion, and direct VictoriaMetrics /
+VictoriaLogs export:
+
+    make
+    target/release/nanodrip-server set-secret --data-dir ./data --person 0 --secret <secret>
+    target/release/nanodrip-server serve \
+      --data-dir ./data \
+      --device scout \
+      --site home \
+      --tz America/Los_Angeles \
+      --ui-listen 0.0.0.0:8160 \
+      --nightscout-listen 0.0.0.0:8162 \
+      --vm-import-url http://127.0.0.1:8428/api/v1/import/prometheus \
+      --vm-delete-url http://127.0.0.1:8428/api/v1/admin/tsdb/delete_series
+
+subcommands:
+
+- `serve`: runs the HTTP listeners (`--ui-listen` for full UI + `/api/*`,
+  `--nightscout-listen` for write-only `/api/v1/*` only), persists state in
+  `--data-dir` (`log.bin`, `tags.bin`, `people.tsv`, `mqtt.tsv`, `mqtt.cursor`,
+  `vm.cursor`, `dismissed.tsv`), auto-tags nighttime compression lows using
+  `--tz` / `TZ`, and pushes clean readings (`nanodrip_person_glucose` and
+  `nanodrip_person_trend`) to VictoriaMetrics with retroactive resync when
+  `unreliable` stretches change. all flags also accept `NANODRIP_*` env vars.
+- `import --data-dir <dir> [--status <file>] [--readings <file>]... [--tags <file>]`:
+  imports exported `/api/status`, `/api/readings`, and `/api/tags` JSON files
+  while preserving real BLE sensor IDs, clocks, and trends.
+- `resync-vm --data-dir <dir> --site <site> --vm-import-url <url> --vm-delete-url <url> [--person <id|name>]`:
+  deletes and re-imports each person's clean VictoriaMetrics series in 5000-line
+  chunks.
+- `set-secret --data-dir <dir> --person <id|name> --secret <secret>`:
+  sets or clears a person's Nightscout API secret from the command line.
 
 ## web UI
 
@@ -153,7 +191,8 @@ from an iPhone.
 | `POST /api/nightscout` | set or clear the Nightscout API `secret` for `person` |
 | `GET /api/v1/status[.json]` | Nightscout status probe |
 | `GET /api/v1/experiments/test` | Nightscout `api-secret` check |
-| `POST /api/v1/entries[.json]` | upload Nightscout `sgv` entries (routed to the person matching `api-secret`) |
+| `GET`/`POST /api/v1/treatments[.json]` | Nightscout treatments sync ack (`[]`) with a valid `api-secret` |
+| `POST /api/v1/entries[.json]` | upload Nightscout `sgv` entries (routed to the person matching `api-secret`; write-only, `GET` returns 404) |
 | `POST /api/v1/devicestatus[.json]` | accept uploader status pings with a valid `api-secret` |
 
 `/api/summary` and `/api/readings` take `sensor=<id>` to show one sensor, or

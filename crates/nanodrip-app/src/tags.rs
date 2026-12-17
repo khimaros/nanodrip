@@ -274,6 +274,10 @@ impl Tags {
         &self.held[from..self.held.len().min(from + count)]
     }
 
+    pub fn all(&self) -> &[Tag] {
+        &self.held
+    }
+
     fn position(&self, tag: &Tag) -> Option<usize> {
         self.held.iter().position(|held| held == tag)
     }

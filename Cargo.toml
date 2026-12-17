@@ -1,6 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/nanodrip-core", "crates/nanodrip-app", "crates/nanodrip-sim"]
+members = [
+    "crates/nanodrip-analytics",
+    "crates/nanodrip-wasm",
+    "crates/nanodrip-core",
+    "crates/nanodrip-app",
+    "crates/nanodrip-sim",
+    "crates/nanodrip-server",
+]
 exclude = ["firmware"]
 
 [workspace.package]

@@ -612,11 +612,53 @@ const SPREAD_QUANTILES = [0.25, 0.5, 0.75]
 const TODAY_HOURS = [0, 6, 12, 18]
 const TYPICAL_HOURS = [3, 9, 15, 21]
 const DEFAULT_SCORE = "gri"
+const ANALYTICS_WASM_B64 = "__ANALYTICS_WASM__"
+const analyticsBytes = Uint8Array.from(atob(ANALYTICS_WASM_B64), c => c.charCodeAt(0))
+let analyticsWasm = null
+let analyticsReady = Promise.resolve()
+try {
+  analyticsWasm = new WebAssembly.Instance(new WebAssembly.Module(analyticsBytes)).exports
+} catch {
+  analyticsReady = WebAssembly.instantiate(analyticsBytes).then(r => {
+    analyticsWasm = r.instance.exports
+    if (readings.length) renderChart()
+  })
+}
+
+function copyF64(values) {
+  const len = values.length
+  if (!len) return [0, 0]
+  const ptr = analyticsWasm.alloc_f64(len)
+  new Float64Array(analyticsWasm.memory.buffer, ptr, len).set(values)
+  return [ptr, len]
+}
+
+function readOut() {
+  const len = analyticsWasm.out_len()
+  if (!len) return []
+  const ptr = analyticsWasm.out_ptr()
+  return Array.from(new Float64Array(analyticsWasm.memory.buffer, ptr, len))
+}
+
+function packPoints(points, withLocal = false) {
+  const flat = new Float64Array(points.length * 5)
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i], o = i * 5
+    flat[o] = p.time
+    flat[o + 1] = p.glucose
+    flat[o + 2] = p.trend ?? NaN
+    flat[o + 3] = withLocal ? new Date(p.time * 1000).getHours() : 0
+    flat[o + 4] = withLocal && leftOut(p) ? 1 : 0
+  }
+  return flat
+}
+
 /// the glycemia risk index (Klonoff 2022): very low time counts most, high time least.
 function gri(values) {
-  const share = test => values.filter(test).length / values.length * 100
-  return Math.min(100, 3 * share(g => g < 54) + 2.4 * share(g => g >= 54 && g < 70) +
-    1.6 * share(g => g > 250) + 0.8 * share(g => g > 180 && g <= 250))
+  if (!values.length) return 0
+  const [ptr, len] = copyF64(values)
+  try { return analyticsWasm.wasm_gri(ptr, len) }
+  finally { analyticsWasm.free_f64(ptr, len) }
 }
 const SCORES = {
   gri: {label: "glycemia risk index", better: "lower is better", unit: "", of: gri,
@@ -864,12 +906,12 @@ function promptForget(who, pairing, label, sensors) {
 }
 
 /// one person's name, sensors and a way to pair the next one.
-function personSettings(who, sensors) {
+function personSettings(who, sensors, ble = true) {
   const rename = plainButton("rename", () => {
     const name = prompt("new name", who.name)
     if (name) post("/api/person", {id: who.id, name})
   })
-  const rows = who.pairings.map(pairing => {
+  const rows = ble ? who.pairings.map(pairing => {
     const label = pairing.sensor ? sensorName(sensors, pairing.sensor) : "new sensor"
     const forget = plainButton("forget", () => {
       if (!pairing.sensor) {
@@ -882,10 +924,10 @@ function personSettings(who, sensors) {
     const noteText = inactive ? stateName(who.latest.state) : pairing.sensor ? "paired" : "waiting for it to be found"
     const note = html("small", {className: inactive ? "expired-note" : ""}, noteText)
     return html("li", {}, html("span", {}, `${label} `, note), forget)
-  })
-  const earlier = sensors.filter(s => s.person === who.id && !who.pairings.some(p => p.sensor === s.id))
-  const notes = [who.pairings.length ? "" : "no sensor paired.",
-    earlier.length ? `${earlier.length} earlier sensor${earlier.length > 1 ? "s" : ""}.` : ""].filter(Boolean)
+  }) : []
+  const earlier = sensors.filter(s => s.person === who.id && (!ble || !who.pairings.some(p => p.sensor === s.id)))
+  const notes = [ble && !who.pairings.length ? "no sensor paired." : "",
+    earlier.length ? `${earlier.length} ${ble ? "earlier " : ""}sensor${earlier.length > 1 ? "s" : ""}.` : ""].filter(Boolean)
   if (notes.length) rows.push(html("li", {}, html("small", {}, notes.join(" "))))
   const code = html("input", {autocomplete: "off", maxLength: 6, required: true})
   const form = html("form", {className: "inline"},
@@ -909,26 +951,33 @@ function personSettings(who, sensors) {
     event.preventDefault()
     if (secret.value) post("/api/nightscout", {person: who.id, secret: secret.value})
   }
-  const card = html("div", {className: "person"}, html("h3", {}, who.name, rename), html("ul", {}, ...rows), form, nsForm)
+  const children = [html("h3", {}, who.name, rename)]
+  if (rows.length) children.push(html("ul", {}, ...rows))
+  if (ble) children.push(form)
+  children.push(nsForm)
+  const card = html("div", {className: "person"}, ...children)
   card.dataset.person = who.id
   return card
 }
 
 function renderSensor(status) {
   latestStatus = status
-  const lines = [status.certificates ? "certificates saved" : "certificates missing"]
+  const ble = status.ble !== false
+  const lines = ble ? [status.certificates ? "certificates saved" : "certificates missing"] : []
   if (status.last_error) lines.push(ERRORS[status.last_error] || status.last_error)
   $("sensor-status").textContent = lines.join(" / ")
   if (!status.paired && !status.people.some(p => p.nightscout)) $("settings").open = $("sensor").open = true
+  $("network").hidden = !ble
   $("wifi-status").textContent = status.wifi_ssid ? `network: ${status.wifi_ssid}` : "hosting setup network"
   // drawn again only on a change, and never under someone typing a code
   const shown = JSON.stringify([
+    ble,
     status.people.map(p => [p.name, p.pairings, p.nightscout, isInactive(p.latest) ? [p.latest.sensor, p.latest.state] : null]),
     status.sensors.map(s => s.person),
   ])
   if (shown !== peopleShown && !$("people-list").contains(document.activeElement)) {
     peopleShown = shown
-    $("people-list").replaceChildren(...status.people.map(who => personSettings(who, status.sensors)))
+    $("people-list").replaceChildren(...status.people.map(who => personSettings(who, status.sensors, ble)))
   }
 }
 
@@ -1913,13 +1962,17 @@ function renderTypical(today, days, midnight, now) {
 function soonFit(points, now) {
   const newest = points[points.length - 1]
   if (!newest) return {problem: "the next 30 minutes needs a reading from the last 15."}
-  if (now - newest.time > FRESH_SECONDS) return {problem: `the next 30 minutes needs a reading from the last 15; the newest is ${duration(now - newest.time)} old.`}
-  const recent = between(points, newest.time - FIT_SECONDS, newest.time + 1)
-  if (recent.length < MIN_FIT_POINTS) return {problem: "the next 30 minutes needs more readings from the last half hour."}
-  const meanTime = recent.reduce((s, p) => s + p.time, 0) / recent.length
-  const meanValue = recent.reduce((s, p) => s + p.glucose, 0) / recent.length
-  const slope = recent.reduce((s, p) => s + (p.time - meanTime) * (p.glucose - meanValue), 0) /
-    recent.reduce((s, p) => s + (p.time - meanTime) ** 2, 0)
+  const [ptr, len] = copyF64(packPoints(points))
+  let code, out
+  try {
+    code = analyticsWasm.wasm_soon_fit(ptr, len, now)
+    out = code === 0 ? readOut() : []
+  } finally {
+    analyticsWasm.free_f64(ptr, len)
+  }
+  if (code === 2) return {problem: `the next 30 minutes needs a reading from the last 15; the newest is ${duration(now - newest.time)} old.`}
+  if (code !== 0) return {problem: "the next 30 minutes needs more readings from the last half hour."}
+  const slope = out[2]
   return {newest, slope, at: t => newest.glucose + slope * (t - newest.time)}
 }
 
@@ -2044,68 +2097,35 @@ const dismissedKey = () => `dismissed-lows:${person}`
 const dismissedLows = () => JSON.parse(localStorage.getItem(dismissedKey()) || "[]")
 const dismissLow = start => localStorage.setItem(dismissedKey(), JSON.stringify([...dismissedLows(), start]))
 
-const lowestOf = points => points.reduce((a, b) => b.glucose < a.glucose ? b : a)
-
-/// how fast glucose moved from the reading before the one at i, in mg/dL per
-/// minute, or null across missing readings.
-function speedInto(points, i) {
-  const before = points[i - 1], gap = before ? points[i].time - before.time : 0
-  return gap > 0 && gap <= STALE_SECONDS ? (points[i].glucose - before.glucose) * 60 / gap : null
-}
-
-/// the readings from a fast fall into the one before they came back for good,
-/// when the fall is deep enough and recovers. a return across missing readings
-/// or sensor errors counts, and a sensor error in the dip allows a slower or
-/// shallower fall.
-function bounceFrom(points, i, errors) {
-  const speed = speedInto(points, i) ?? 0
-  if (speed > -ERROR_COMPRESSION_SPEED) return null
-  const before = points[i - 1], first = points[i]
-  const top = Math.max(...between(points, before.time - COMPRESSION_LEAD, before.time + 1).map(p => p.glucose))
-  const bottom = lowestOf(between(points, first.time, before.time + COMPRESSION_FALL + 1))
-  const rebound = speed > -COMPRESSION_SPEED ? first.glucose : before.glucose
-  if (between(points, first.time + 1, bottom.time).some(p => p.glucose >= rebound)) return null
-  const initialDrop = top - bottom.glucose
-  const level = bottom.glucose + Math.max(initialDrop, 0) * COMPRESSION_BACK
-  const backAt = k => {
-    const p = points[k], prev = points[k - 1], hold = between(points, p.time, p.time + COMPRESSION_HOLD + 1)
-    const acrossError = prev && errors.some(t => t > prev.time && t < p.time)
-    const fast = acrossError ? p.glucose > prev.glucose : (speedInto(points, k) ?? COMPRESSION_SPEED) >= COMPRESSION_SPEED
-    return fast && hold.length > 1 && hold.every(q => q.glucose >= level)
-  }
-  const from = lowerBound(points, bottom.time + 1), to = lowerBound(points, bottom.time + COMPRESSION_RECOVERY + 1)
-  const k = points.slice(from, to).findIndex((_, j) => backAt(from + j))
-  const back = k < 0 ? null : points[from + k]
-  if (!back) return null
-  const flagged = errors.some(time => time >= before.time && time <= back.time)
-  const drop = flagged ? Math.max(top, back.glucose) - bottom.glucose : initialDrop
-  if (drop < (flagged ? ERROR_COMPRESSION_DROP : COMPRESSION_DROP)) return null
-  if (speed > -COMPRESSION_SPEED && !flagged) return null
-  const fell = between(points, first.time, back.time), low = lowestOf(fell)
-  return {start: first.time, end: fell.at(-1).time, top: Math.max(top, back.glucose), low: low.glucose, bottom: low.time}
-}
-
 /// fast night drops that came back on their own with no tag around them, which
 /// is how lying on a sensor looks, newest first. ones already left out, marked,
 /// or turned down are not offered again.
 function compressionLows(points, held = readings) {
-  const found = [], dismissed = dismissedLows()
+  if (points.length < 2) return []
   const errors = held.filter(r => r.state === SENSOR_ERROR && r.time !== null).map(r => r.time)
-  for (let i = 1; i < points.length; i++) {
-    const hour = new Date(points[i].time * 1000).getHours()
-    if (hour >= NIGHT_UNTIL && hour < NIGHT_FROM) continue
-    if (leftOut(points[i])) continue
-    const dip = bounceFrom(points, i, errors)
-    if (!dip) continue
-    const marked = stretches().some(t => t.time <= dip.end && t.end >= dip.start)
-    if (marked) continue
-    i = lowerBound(points, dip.end)
-    const explained = tags.some(t => isMealNote(t) &&
-      t.time >= dip.bottom - EXPLAINED_BEFORE && t.time <= dip.bottom + EXPLAINED_AFTER)
-    const already = between(points, dip.start, dip.end + 1).every(p => leftOut(p))
-    if (!explained && !already && !dismissed.includes(dip.start)) found.push(dip)
+  const marked = stretches().flatMap(t => [t.time, t.end])
+  const meals = tags.filter(isMealNote).map(t => t.time)
+  const dismissed = dismissedLows()
+  const [pPtr, pLen] = copyF64(packPoints(points, true))
+  const [ePtr, eLen] = copyF64(errors)
+  const [sPtr, sLen] = copyF64(marked)
+  const [mPtr, mLen] = copyF64(meals)
+  const [dPtr, dLen] = copyF64(dismissed)
+  try {
+    const count = analyticsWasm.wasm_compression_lows(pPtr, pLen, ePtr, eLen, sPtr, sLen, mPtr, mLen, dPtr, dLen)
+    const out = readOut(), found = []
+    for (let i = 0; i < count; i++) {
+      const o = i * 5
+      found.push({start: out[o], end: out[o + 1], top: out[o + 2], low: out[o + 3], bottom: out[o + 4]})
+    }
+    return found
+  } finally {
+    analyticsWasm.free_f64(pPtr, pLen)
+    analyticsWasm.free_f64(ePtr, eLen)
+    analyticsWasm.free_f64(sPtr, sLen)
+    analyticsWasm.free_f64(mPtr, mLen)
+    analyticsWasm.free_f64(dPtr, dLen)
   }
-  return found.reverse()
 }
 
 /// what saving the + box sends: a note's name and maybe its end, a meter
@@ -2131,11 +2151,8 @@ function renderForecast() {
   renderOutlook(points, now)
 }
 
-let outcomeCache = {key: null}
-
-const speedOf = slope => SPEED_EDGES.filter(edge => slope >= edge).length
-
-const spreadOf = offsets => offsets.length >= MIN_OUTCOMES ? WINDOW_SHARES.map(share => quantile(offsets, share)) : null
+let turnCache = {key: null}
+let windowCache = {key: null}
 
 const isMealNote = tag => kindOf(tag) === "note" && !NOT_MEALS.some(word => tag.name.includes(word))
 const mealBefore = time => tags.filter(t => isMealNote(t) && t.time <= time &&
@@ -2143,172 +2160,50 @@ const mealBefore = time => tags.filter(t => isMealNote(t) && t.time <= time &&
 /// the sensor's own rate follows the last few minutes; the fitted line lags behind it.
 const rateOf = (point, fit) => point.trend ?? fit.slope * 60
 
-/// how readings turned out on this history, by speed: against the line at each
-/// step ahead, where falls tend to level off so their window leans upward, and
-/// the highest and lowest reading within the 30 minutes, with when it came. the
-/// extremes are kept apart by whether a meal came before, as a fast rise after
-/// one went 13 mg/dL higher in the middle while one without was a short bump.
-function lineOutcomes(points) {
-  const key = `${points.length}:${tags.length}`
-  if (outcomeCache.key === key) return outcomeCache
-  const speeds = SPEED_EDGES.length + 1
-  const steps = Array.from({length: speeds}, () => WINDOW_STEPS.map(() => []))
-  const turnSets = () => Array.from({length: speeds}, () => ({up: [], upAt: [], down: [], downAt: []}))
-  const turns = {any: turnSets(), meal: turnSets(), none: turnSets()}
-  for (let i = MIN_FIT_POINTS; i < points.length; i++) {
-    const now = points[i], fit = soonFit(points.slice(Math.max(0, i - FIT_LOOKBACK), i + 1), now.time)
-    if (fit.problem) continue
-    WINDOW_STEPS.forEach((step, k) => {
-      const later = points[lowerBound(points, now.time + step - READING_SECONDS / 2)]
-      if (later && Math.abs(later.time - now.time - step) <= READING_SECONDS / 2)
-        steps[speedOf(fit.slope)][k].push(later.glucose - fit.at(later.time))
-    })
-    const ahead = between(points, now.time + 1, now.time + SOON_SECONDS + READING_SECONDS / 2)
-    if (ahead.length < MIN_AHEAD) continue
-    const top = ahead.reduce((a, b) => b.glucose > a.glucose ? b : a)
-    const bottom = ahead.reduce((a, b) => b.glucose < a.glucose ? b : a)
-    const speed = speedOf(rateOf(now, fit) / 60)
-    for (const set of [turns.any, mealBefore(now.time) ? turns.meal : turns.none]) {
-      set[speed].up.push(top.glucose - now.glucose)
-      set[speed].upAt.push(top.time - now.time)
-      set[speed].down.push(bottom.glucose - now.glucose)
-      set[speed].downAt.push(bottom.time - now.time)
-    }
-  }
-  const summary = set => set.map(t => ({up: spreadOf(t.up), upAt: quantile(t.upAt, 0.5),
-    down: spreadOf(t.down), downAt: quantile(t.downAt, 0.5)}))
-  outcomeCache = {
-    key,
-    steps: steps.map(bin => bin.map(spreadOf)),
-    turns: {any: summary(turns.any), meal: summary(turns.meal), none: summary(turns.none)},
-  }
-  return outcomeCache
-}
-
 /// where the next 30 minutes turn: the highest point, or the lowest while
-/// falling, as the reading that matters is the one at the extreme. moments like
-/// this one, after a meal or not, are used when there are enough of them.
+/// falling, as the reading that matters is the one at the extreme.
 function turnOf(points, fit) {
-  const speed = speedOf(rateOf(fit.newest, fit) / 60), turns = lineOutcomes(points).turns
-  const kind = speed < FALLING_SPEEDS ? "down" : "up"
-  const context = mealBefore(fit.newest.time) ? "meal" : "none"
-  const turn = turns[context][speed][kind] ? turns[context][speed] : turns.any[speed]
-  const spread = turn[kind]
-  if (!spread) return null
-  const [low, middle, high] = spread.map(offset => inSensorRange(fit.newest.glucose + offset))
-  return {kind, low, middle, high, time: fit.newest.time + turn[`${kind}At`]}
-}
-
-const inSensorRange = v => Math.min(SENSOR_RANGE[1], Math.max(SENSOR_RANGE[0], v))
-
-/// the reading within half a reading of a time, if there is one.
-function pointNear(points, time) {
-  const found = points[lowerBound(points, time - READING_SECONDS / 2)]
-  return found && Math.abs(found.time - time) <= READING_SECONDS / 2 ? found : null
-}
-
-/// the last 2 hours as the ridge reads them: the reading, then how far each
-/// earlier one sat from it. null when one is missing.
-function ridgeFeatures(points, point) {
-  const last = point.glucose, row = [last]
-  for (let k = 1; k < RIDGE_LAGS; k++) {
-    const earlier = pointNear(points, point.time - k * READING_SECONDS)
-    if (!earlier) return null
-    row.push(earlier.glucose - last)
-  }
-  return row
-}
-
-/// solves a small linear system by elimination with partial pivoting.
-function solve(matrix, vector) {
-  const a = matrix.map((row, i) => [...row, vector[i]]), n = a.length
-  for (let c = 0; c < n; c++) {
-    let pivot = c
-    for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[pivot][c])) pivot = r
-    const held = a[c]
-    a[c] = a[pivot]
-    a[pivot] = held
-    for (let r = c + 1; r < n; r++) {
-      const factor = a[r][c] / a[c][c]
-      for (let k = c; k <= n; k++) a[r][k] -= factor * a[c][k]
+  const key = `${points.length}:${fit.newest.time}:${fit.slope}:${tags.length}`
+  if (turnCache.key === key) return turnCache.value
+  const meals = tags.filter(isMealNote).map(t => t.time)
+  const [pPtr, pLen] = copyF64(packPoints(points))
+  const [mPtr, mLen] = copyF64(meals)
+  let value = null
+  try {
+    const ok = analyticsWasm.wasm_forecast_turn(
+      pPtr, pLen, fit.newest.time, fit.newest.glucose, fit.slope, fit.newest.trend ?? NaN, mPtr, mLen)
+    if (ok) {
+      const out = readOut()
+      value = {kind: out[0] ? "down" : "up", low: out[1], middle: out[2], high: out[3], time: out[4]}
     }
+  } finally {
+    analyticsWasm.free_f64(pPtr, pLen)
+    analyticsWasm.free_f64(mPtr, mLen)
   }
-  const x = new Array(n).fill(0)
-  for (let r = n - 1; r >= 0; r--) {
-    let sum = a[r][n]
-    for (let k = r + 1; k < n; k++) sum -= a[r][k] * x[k]
-    x[r] = sum / a[r][r]
-  }
-  return x
+  turnCache = {key, value}
+  return value
 }
 
-/// one ridge regression per step ahead on the change from the reading, with
-/// standardized inputs and an unpenalized intercept, and the spread of its
-/// misses on the moments it learned from.
-function fitRidge(rows, targets) {
-  const n = rows.length, width = rows[0].length + 1
-  const mean = rows[0].map((_, j) => rows.reduce((s, r) => s + r[j], 0) / n)
-  const sd = mean.map((m, j) => Math.sqrt(rows.reduce((s, r) => s + (r[j] - m) ** 2, 0) / n) + 1e-6)
-  const scale = row => [1, ...row.map((v, j) => (v - mean[j]) / sd[j])]
-  const gram = Array.from({length: width}, (_, a) => new Array(width).fill(0))
-  const sums = WINDOW_STEPS.map(() => new Array(width).fill(0))
-  rows.forEach((row, i) => {
-    const z = scale(row)
-    for (let a = 0; a < width; a++) {
-      for (let b = 0; b < width; b++) gram[a][b] += z[a] * z[b]
-      for (let k = 0; k < sums.length; k++) sums[k][a] += z[a] * targets[i][k]
-    }
-  })
-  for (let a = 1; a < width; a++) gram[a][a] += RIDGE_ALPHA
-  const weights = sums.map(sum => solve(gram, sum))
-  const predict = row => {
-    const z = scale(row)
-    return weights.map(w => w.reduce((s, c, a) => s + c * z[a], 0))
-  }
-  const guesses = rows.map(predict)
-  const spreads = WINDOW_STEPS.map((_, k) => {
-    const misses = targets.map((t, i) => t[k] - guesses[i][k])
-    return WINDOW_SHARES.map(share => quantile(misses, share))
-  })
-  return {predict, spreads}
-}
-
-let ridgeCache = {key: null}
-
-/// the ridge forecast learned from every past moment with 2 whole hours behind
-/// it and the next 30 minutes after, or null until there are enough of them.
-function ridgeModel(points) {
-  const key = `${points.length}:${points.at(-1)?.time}`
-  if (ridgeCache.key === key) return ridgeCache.model
-  const rows = [], targets = []
-  points.forEach(point => {
-    const later = WINDOW_STEPS.map(step => pointNear(points, point.time + step))
-    const row = !later.includes(null) && ridgeFeatures(points, point)
-    if (!row) return
-    rows.push(row)
-    targets.push(later.map(p => p.glucose - point.glucose))
-  })
-  ridgeCache = {key, model: rows.length >= MIN_RIDGE_MOMENTS ? fitRidge(rows, targets) : null}
-  return ridgeCache.model
-}
-
-/// the likely range at each step ahead, inside what the sensor can report: the
-/// ridge forecast's when it has learned and the last 2 hours are whole, which
-/// on real history missed less than the line, else the line's, corrected by
-/// how past readings at this speed turned out.
+/// the likely range at each step ahead, inside what the sensor can report:
+/// ridge regression when enough 2 hour history exists, else the line spread.
 function windowOf(points, fit) {
-  const model = ridgeModel(points), row = model && ridgeFeatures(points, fit.newest)
-  const at = (step, base, [low, middle, high]) => ({time: fit.newest.time + step,
-    low: inSensorRange(base + low), middle: inSensorRange(base + middle), high: inSensorRange(base + high)})
-  if (row) {
-    const ahead = model.predict(row)
-    return {text: RIDGE_TEXT, steps: WINDOW_STEPS.map((step, k) => at(step, fit.newest.glucose + ahead[k], model.spreads[k]))}
+  const key = `${points.length}:${fit.newest.time}:${fit.slope}`
+  if (windowCache.key === key) return windowCache.value
+  const [pPtr, pLen] = copyF64(packPoints(points))
+  let value
+  try {
+    const isRidge = analyticsWasm.wasm_forecast_window(pPtr, pLen, fit.newest.time, fit.newest.glucose, fit.slope)
+    const out = readOut(), steps = []
+    for (let k = 0; k < 3; k++) {
+      const o = k * 4
+      steps.push({time: out[o], low: out[o + 1], middle: out[o + 2], high: out[o + 3]})
+    }
+    value = {text: isRidge ? RIDGE_TEXT : WINDOW_TEXT, steps}
+  } finally {
+    analyticsWasm.free_f64(pPtr, pLen)
   }
-  const bin = lineOutcomes(points).steps[speedOf(fit.slope)]
-  return {text: WINDOW_TEXT, steps: WINDOW_STEPS.map((step, k) => {
-    const guess = SOON_SPREAD * step / SOON_SECONDS
-    return at(step, fit.at(fit.newest.time + step), bin[k] ?? [-guess, 0, guess])
-  })}
+  windowCache = {key, value}
+  return value
 }
 
 /// the turn ahead in words, or the value at 30 minutes while history is short.
@@ -2920,7 +2815,7 @@ $("more-rows").onclick = () => { tableLimit += TABLE_ROWS; renderTable() }
 for (const id of ["chart", "crowd-chart"]) $(id).addEventListener("wheel", onChartWheel, {passive: false})
 if (together) showTogether(true)
 renderRanges()
-loadCache().then(cached => {
+Promise.all([analyticsReady, loadCache()]).then(([, cached]) => {
   if (!readings.length && cached.length) {
     readings = cached
     renderChart()

@@ -6,4 +6,5 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+nanodrip-analytics = { path = "../nanodrip-analytics" }
 nanodrip-core = { path = "../nanodrip-core" }
