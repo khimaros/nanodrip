@@ -4,6 +4,7 @@
 mod feed;
 mod log;
 mod mqtt;
+mod nightscout;
 mod people;
 mod settings;
 mod store;

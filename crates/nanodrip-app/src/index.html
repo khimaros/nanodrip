@@ -896,7 +896,20 @@ function personSettings(who, sensors) {
       post("/api/pair", {code: code.value.trim(), person: who.id})
     }
   }
-  const card = html("div", {className: "person"}, html("h3", {}, who.name, rename), html("ul", {}, ...rows), form)
+  const secret = html("input", {type: "password", autocomplete: "off", maxLength: 64,
+    placeholder: who.nightscout ? "saved (enter to replace)" : "optional"})
+  const nsControls = [html("label", {}, "nightscout api secret", secret), html("button", {type: "submit"}, "save")]
+  if (who.nightscout) {
+    nsControls.push(plainButton("clear", () => {
+      if (confirm(`clear nightscout api secret for ${who.name}?`)) post("/api/nightscout", {person: who.id, secret: ""})
+    }))
+  }
+  const nsForm = html("form", {className: "inline"}, ...nsControls)
+  nsForm.onsubmit = event => {
+    event.preventDefault()
+    if (secret.value) post("/api/nightscout", {person: who.id, secret: secret.value})
+  }
+  const card = html("div", {className: "person"}, html("h3", {}, who.name, rename), html("ul", {}, ...rows), form, nsForm)
   card.dataset.person = who.id
   return card
 }
@@ -906,11 +919,11 @@ function renderSensor(status) {
   const lines = [status.certificates ? "certificates saved" : "certificates missing"]
   if (status.last_error) lines.push(ERRORS[status.last_error] || status.last_error)
   $("sensor-status").textContent = lines.join(" / ")
-  if (!status.paired) $("settings").open = $("sensor").open = true
+  if (!status.paired && !status.people.some(p => p.nightscout)) $("settings").open = $("sensor").open = true
   $("wifi-status").textContent = status.wifi_ssid ? `network: ${status.wifi_ssid}` : "hosting setup network"
   // drawn again only on a change, and never under someone typing a code
   const shown = JSON.stringify([
-    status.people.map(p => [p.name, p.pairings, isInactive(p.latest) ? [p.latest.sensor, p.latest.state] : null]),
+    status.people.map(p => [p.name, p.pairings, p.nightscout, isInactive(p.latest) ? [p.latest.sensor, p.latest.state] : null]),
     status.sensors.map(s => s.person),
   ])
   if (shown !== peopleShown && !$("people-list").contains(document.activeElement)) {

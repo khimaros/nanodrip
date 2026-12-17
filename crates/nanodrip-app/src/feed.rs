@@ -25,6 +25,14 @@ pub struct HistoryLog {
     pub(crate) unsaved: Vec<Entry>,
 }
 
+/// a reading accepted over http (such as nightscout upload) waiting to be
+/// picked up by the mqtt feed, with the sensor's prior newest clock so cursor
+/// seeding works the same as for ble sessions.
+pub(crate) struct Ingested {
+    pub entry: Entry,
+    pub prior: Option<u32>,
+}
+
 /// state read by the web ui while the ble side keeps writing.
 #[derive(Default)]
 pub struct Shared {
@@ -32,6 +40,7 @@ pub struct Shared {
     pub store: Mutex<Store>,
     pub log: Mutex<HistoryLog>,
     pub tags: Mutex<Tags>,
+    pub(crate) ingested: Mutex<Vec<Ingested>>,
     pub history_epoch: AtomicUsize,
     pub pending: AtomicUsize,
     pub free_memory: AtomicUsize,
@@ -382,11 +391,16 @@ impl Feed {
     /// anything unconfirmed stays queued for the next flush, so a broker outage
     /// does not lose readings.
     pub fn flush(&mut self) {
+        let ingested: Vec<Ingested> = self.shared.ingested.lock().unwrap().drain(..).collect();
         let Some(config) = self.mqtt_config() else {
             self.pending.clear();
             self.update_pending_count();
             return;
         };
+        for item in ingested {
+            self.cursor.seed(item.entry.sensor, item.prior.unwrap_or(0));
+            self.queue_entry(item.entry);
+        }
         let known: Vec<SensorId> = self
             .shared
             .store

@@ -460,9 +460,10 @@ impl Radio {
     async fn cycle(&mut self) -> Result<Duration> {
         let settings = self.sync_settings()?;
         if !settings.paired() {
-            // nothing to read yet, so pairing does not start out overdue
+            // nothing to read over ble yet, so pairing does not start out overdue
             mark(&LAST_READING_SECONDS);
-            self.feed.set_error(Some("unpaired"));
+            let error = (!settings.people.has_nightscout()).then_some("unpaired");
+            self.feed.set_error(error);
             return Ok(UNPAIRED_WAIT);
         }
         let found = self.find_sensor(&settings.people).await?;

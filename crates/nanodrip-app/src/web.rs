@@ -8,7 +8,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::feed::{Shared, MIN_VALID_UNIX};
+use crate::feed::{Ingested, Shared, MIN_VALID_UNIX};
+use crate::nightscout::{parse_entries, sensor_id, NIGHTSCOUT_BASE, NIGHTSCOUT_NAME};
 use crate::people::{sensor_from_hex, People, PersonId};
 use crate::settings::Settings;
 use crate::store::{hex_id, name_text, Entry, SensorId, Store};
@@ -36,8 +37,8 @@ const MAX_SUMMARY_HOURS: usize = 168;
 const SECONDS_PER_HOUR: u32 = 3600;
 /// holds the request buffers and the rendered reading history.
 const CONNECTION_STACK: usize = 8192;
-/// certificate parts are posted as hex, so this has to fit a few kilobytes.
-const MAX_REQUEST: usize = 16384;
+/// fits hex certificate uploads and multi-hour nightscout entry batches.
+const MAX_REQUEST: usize = 65536;
 /// browsers cannot add this header cross-origin without a preflight we never
 /// answer, which keeps other sites from changing the pairing.
 const GUARD_HEADER: &str = "x-nanodrip:";
@@ -220,10 +221,11 @@ fn people_json(store: &Store, people: &People) -> String {
             .collect();
         let (low, high) = people.target(id);
         format!(
-            r#"{{"id":{id},"name":{},"target_low":{low},"target_high":{high},"count":{count},"latest":{},"pairings":[{}]}}"#,
+            r#"{{"id":{id},"name":{},"target_low":{low},"target_high":{high},"count":{count},"latest":{},"pairings":[{}],"nightscout":{}}}"#,
             json_string(&person.name),
             optional_json(store.latest(Some(&owned))),
             pairings.join(","),
+            person.nightscout_secret.is_some(),
         )
     }).collect();
     listed.join(",")
@@ -260,6 +262,12 @@ fn status_json(shared: &Shared) -> String {
         .wifi_ssid
         .as_deref()
         .map_or("null".to_string(), json_string);
+    let mqtt_pending = shared.pending.load(Ordering::Relaxed)
+        + if settings.mqtt.is_some() {
+            shared.ingested.lock().unwrap().len() * 2
+        } else {
+            0
+        };
     format!(
         concat!(
             r#"{{"device":{},"latest":{},"count":{},"capacity":{},"free_memory":{},"free_internal":{},"#,
@@ -275,7 +283,7 @@ fn status_json(shared: &Shared) -> String {
         shared.free_internal.load(Ordering::Relaxed),
         sensors.join(","),
         people_json(&store, &settings.people),
-        shared.pending.load(Ordering::Relaxed),
+        mqtt_pending,
         settings.paired(),
         settings.has_certificates(),
         wifi_ssid,
@@ -484,8 +492,83 @@ fn route_post(path: &str, body: &str, shared: &Shared) -> Response {
         ("/api/target", Some(person)) => {
             applied(people.set_target(person, &form_value(body, "low"), &form_value(body, "high")))
         }
-        ("/api/assign" | "/api/pair" | "/api/target", None) => applied(false),
+        ("/api/nightscout", Some(person)) => {
+            applied(people.set_nightscout_secret(person, &form_value(body, "secret")))
+        }
+        ("/api/assign" | "/api/pair" | "/api/target" | "/api/nightscout", None) => applied(false),
         _ => route_settings(path, body, &mut settings),
+    }
+}
+
+fn nightscout_person(request: &Request, shared: &Shared) -> Option<PersonId> {
+    let header = request.api_secret.as_deref()?;
+    shared
+        .settings
+        .lock()
+        .unwrap()
+        .people
+        .person_for_nightscout(header)
+}
+
+fn ingest_nightscout(body: &str, person: PersonId, shared: &Shared) -> Response {
+    let Ok(entries) = parse_entries(body, person) else {
+        return text("400 Bad Request", "invalid json\n");
+    };
+    if !entries.is_empty() {
+        let id = sensor_id(person);
+        let mut added = Vec::new();
+        {
+            let mut store = shared.store.lock().unwrap();
+            let mut settings = shared.settings.lock().unwrap();
+            let mut history = shared.log.lock().unwrap();
+            store.identify(id, NIGHTSCOUT_NAME, NIGHTSCOUT_BASE);
+            settings.people.assign(id, person);
+            for entry in entries {
+                let prior = store.latest_clock(&id);
+                if store.insert(&entry) {
+                    if history.ring.is_some() {
+                        history.unsaved.push(entry.clone());
+                    }
+                    added.push(Ingested { entry, prior });
+                }
+            }
+        }
+        let _ = shared.save_history();
+        if !added.is_empty() {
+            shared.ingested.lock().unwrap().extend(added);
+        }
+    }
+    json(Body::Text("[]".to_string()))
+}
+
+fn route_nightscout(request: &Request, path: &str, shared: &Shared) -> Response {
+    match (request.method.as_str(), path) {
+        ("GET", "/api/v1/status" | "/api/v1/status.json") => json(Body::Text(format!(
+            r#"{{"status":"ok","apiEnabled":true,"name":{}}}"#,
+            json_string(&shared.device),
+        ))),
+        ("GET", "/api/v1/experiments/test") => {
+            if nightscout_person(request, shared).is_some() {
+                json(Body::Text(r#"{"status":200}"#.to_string()))
+            } else {
+                text("401 Unauthorized", "unauthorized\n")
+            }
+        }
+        ("POST", "/api/v1/entries" | "/api/v1/entries.json") => {
+            match nightscout_person(request, shared) {
+                Some(person) => ingest_nightscout(&request.body, person, shared),
+                None => text("401 Unauthorized", "unauthorized\n"),
+            }
+        }
+        ("POST", "/api/v1/devicestatus" | "/api/v1/devicestatus.json") => {
+            if nightscout_person(request, shared).is_some() {
+                json(Body::Text("[]".to_string()))
+            } else {
+                text("401 Unauthorized", "unauthorized\n")
+            }
+        }
+        ("GET", _) => text("404 Not Found", "not found\n"),
+        _ => text("405 Method Not Allowed", "method not allowed\n"),
     }
 }
 
@@ -513,6 +596,9 @@ fn route(request: &Request, shared: &Shared) -> Response {
         .target
         .split_once('?')
         .unwrap_or((&request.target, ""));
+    if path.starts_with("/api/v1/") {
+        return route_nightscout(request, path, shared);
+    }
     if request.method == "POST" && path.starts_with("/api/") {
         return if request.guarded {
             route_post(path, &request.body, shared)
@@ -552,6 +638,7 @@ struct Request {
     guarded: bool,
     accepts_gzip: bool,
     if_none_match: Option<String>,
+    api_secret: Option<String>,
     body: String,
 }
 
@@ -591,12 +678,14 @@ fn parse_request(data: &[u8], end: usize) -> Option<Request> {
     let accepts_gzip = header_value(head, "accept-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("gzip"));
     let if_none_match = header_value(head, "if-none-match").map(str::to_string);
+    let api_secret = header_value(head, "api-secret").map(str::to_string);
     Some(Request {
         method: parts.next()?.to_string(),
         target: parts.next()?.to_string(),
         guarded,
         accepts_gzip,
         if_none_match,
+        api_secret,
         body,
     })
 }

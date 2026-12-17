@@ -15,7 +15,7 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sntp::EspSntp;
 use esp_idf_svc::sys::{heap_caps_get_free_size, MALLOC_CAP_SPIRAM};
-use nanodrip_app::{serve, Feed, Flash, Log, MqttConfig, Settings, Store};
+use nanodrip_app::{serve, Feed, Flash, Log, MqttConfig, People, Settings, Store};
 
 use ble::Radio;
 use net::Network;
@@ -35,6 +35,7 @@ const MQTT_USER: Option<&str> = option_env!("NANODRIP_MQTT_USER");
 const MQTT_PASS: Option<&str> = option_env!("NANODRIP_MQTT_PASS");
 const DEFAULT_WIFI_SSID: Option<&str> = option_env!("NANODRIP_WIFI_SSID");
 const DEFAULT_WIFI_PASS: &str = configured(option_env!("NANODRIP_WIFI_PASS"), "");
+const DEFAULT_NIGHTSCOUT_SECRET: Option<&str> = option_env!("NANODRIP_NIGHTSCOUT_SECRET");
 const HTTP_ADDRESS: &str = "0.0.0.0:80";
 const WEB_STACK: usize = 8192;
 /// PSRAM left free for everything else, like web pages and session state.
@@ -71,7 +72,12 @@ fn main() -> Result<()> {
     let events = EspSystemEventLoop::take()?;
     let partition = EspDefaultNvsPartition::take()?;
     let persist = Persist::new(partition.clone())?;
+    let mut default_people = People::default();
+    if let Some(secret) = DEFAULT_NIGHTSCOUT_SECRET.filter(|secret| !secret.is_empty()) {
+        default_people.set_nightscout_secret(0, secret);
+    }
     let saved = persist.load_settings(Settings {
+        people: default_people,
         wifi_ssid: DEFAULT_WIFI_SSID
             .filter(|ssid| !ssid.is_empty())
             .map(str::to_string),

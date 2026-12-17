@@ -241,6 +241,15 @@ encrypts the link before using control because Android does that implicitly.
   dropped, so pairing one again starts clean.
 - POST routes need an `x-nanodrip` header, which cross-origin pages cannot send
   without a preflight. this stops CSRF, it is not authentication.
+- Nightscout v1 upload endpoints (`/api/v1/status[.json]`,
+  `/api/v1/experiments/test`, `POST /api/v1/entries[.json]`, and
+  `POST /api/v1/devicestatus[.json]`) let phone collectors such as xDrip4iOS
+  push readings directly to nanodrip. each person may set their own API secret,
+  stored only as its SHA-1 hex digest in the `people` NVS blob so the `api-secret`
+  header uniquely identifies the owner. uploaded readings are stored under a
+  synthetic per-person sensor ID (`NS000000<person>`) with a fixed base epoch
+  (`1_600_000_000`) so older backfilled timestamps never underflow the `u32`
+  sensor clock, then saved to flash and queued for MQTT like BLE readings.
 - certificates are not distributed with nanodrip. `tools/import_keys.py` reads
   them from xDrip's public setup QR code and sends them to the device.
 - ESP-IDF with NimBLE rather than a bare metal stack: WiFi, BLE bonding and

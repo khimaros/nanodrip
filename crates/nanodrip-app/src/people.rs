@@ -5,6 +5,7 @@
 
 use nanodrip_core::Config;
 
+use crate::nightscout::{ct_eq, sha1_hex};
 use crate::store::{hex_id, SensorId};
 
 pub type PersonId = u8;
@@ -14,6 +15,8 @@ pub const MAX_PEOPLE: usize = 8;
 /// forgets the oldest, so changing sensors needs no clean up.
 const PAIRINGS_PER_PERSON: usize = 2;
 const MAX_NAME: usize = 24;
+const MAX_SECRET: usize = 64;
+const SHA1_HEX_LEN: usize = 40;
 /// names are used in mqtt topics, where these are separators and wildcards.
 const TOPIC_CHARACTERS: [char; 3] = ['/', '+', '#'];
 const FIRST_PERSON: &str = "me";
@@ -28,6 +31,8 @@ pub struct Person {
     pub name: String,
     /// unset until a range is chosen, so the default can apply.
     pub target_range: Option<(u16, u16)>,
+    /// lowercase 40-char sha-1 hex of this person's nightscout api secret.
+    pub nightscout_secret: Option<String>,
 }
 
 /// a pairing code, and once a sensor has accepted it, that sensor and its key.
@@ -52,6 +57,7 @@ impl Default for People {
             people: vec![Person {
                 name: FIRST_PERSON.to_string(),
                 target_range: None,
+                nightscout_secret: None,
             }],
             pairings: Vec::new(),
             owners: Vec::new(),
@@ -119,6 +125,7 @@ impl People {
         self.people.push(Person {
             name,
             target_range: None,
+            nightscout_secret: None,
         });
         true
     }
@@ -147,6 +154,56 @@ impl People {
             }
             _ => false,
         }
+    }
+
+    /// sets or clears a person's nightscout api secret, stored as sha-1 hex.
+    /// refuses a secret already used by another person so each secret maps to
+    /// one owner.
+    pub fn set_nightscout_secret(&mut self, id: PersonId, secret: &str) -> bool {
+        if !self.exists(id) {
+            return false;
+        }
+        if secret.is_empty() {
+            self.people[usize::from(id)].nightscout_secret = None;
+            return true;
+        }
+        if secret.len() > MAX_SECRET || secret.chars().any(char::is_control) {
+            return false;
+        }
+        let hash = sha1_hex(secret.as_bytes());
+        let duplicate = self.people.iter().enumerate().any(|(at, person)| {
+            at != usize::from(id)
+                && person
+                    .nightscout_secret
+                    .as_deref()
+                    .is_some_and(|held| ct_eq(held, &hash))
+        });
+        if duplicate {
+            return false;
+        }
+        self.people[usize::from(id)].nightscout_secret = Some(hash);
+        true
+    }
+
+    /// identifies the person matching a nightscout `api-secret` header (either
+    /// its sha-1 hex digest or the plain secret).
+    pub fn person_for_nightscout(&self, header: &str) -> Option<PersonId> {
+        let value = header.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let lower = value.to_ascii_lowercase();
+        let hashed = sha1_hex(value.as_bytes());
+        self.people.iter().enumerate().find_map(|(at, person)| {
+            let held = person.nightscout_secret.as_deref()?;
+            (ct_eq(held, &lower) || ct_eq(held, &hashed)).then_some(at as PersonId)
+        })
+    }
+
+    pub fn has_nightscout(&self) -> bool {
+        self.people
+            .iter()
+            .any(|person| person.nightscout_secret.is_some())
     }
 
     /// starts over with a code: a code already held for this person waits for
@@ -260,6 +317,11 @@ impl People {
         for (sensor, person) in &self.owners {
             out.push_str(&format!("owner\t{}\t{person}\n", hex_id(sensor)));
         }
+        for (at, person) in self.people.iter().enumerate() {
+            if let Some(hash) = &person.nightscout_secret {
+                out.push_str(&format!("nightscout\t{at}\t{hash}\n"));
+            }
+        }
         out
     }
 
@@ -275,6 +337,7 @@ impl People {
                 ["person", name, low, high] => people.people.push(Person {
                     name: name.to_string(),
                     target_range: parse_range(low, high),
+                    nightscout_secret: None,
                 }),
                 ["pairing", person, code, sensor, key] => {
                     let Ok(person) = person.parse() else { continue };
@@ -288,6 +351,15 @@ impl People {
                 ["owner", sensor, person] => {
                     if let (Some(sensor), Ok(person)) = (sensor_from_hex(sensor), person.parse()) {
                         people.owners.push((sensor, person));
+                    }
+                }
+                ["nightscout", person, hash] => {
+                    let valid =
+                        hash.len() == SHA1_HEX_LEN && hash.bytes().all(|b| b.is_ascii_hexdigit());
+                    if let (Ok(id), true) = (person.parse::<usize>(), valid) {
+                        if let Some(held) = people.people.get_mut(id) {
+                            held.nightscout_secret = Some(hash.to_ascii_lowercase());
+                        }
                     }
                 }
                 _ => {}

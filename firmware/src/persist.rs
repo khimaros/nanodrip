@@ -117,13 +117,15 @@ impl Persist {
 
     /// people as saved, or the one pairing and range kept before there were
     /// people, which become the first person's.
-    fn people(&self) -> People {
+    fn people(&self, default_people: People) -> People {
         let saved = String::from_utf8(self.sized_blob(PEOPLE, MAX_PEOPLE_BLOB)).ok();
         if let Some(text) = saved.filter(|text| !text.is_empty()) {
             return People::decode(&text);
         }
-        let mut people = People::default();
-        people.people[0].target_range = self.target_range();
+        let mut people = default_people;
+        if let Some(range) = self.target_range() {
+            people.people[0].target_range = Some(range);
+        }
         if let Some(code) = self.text(CODE) {
             people.pairings.push(Pairing {
                 person: 0,
@@ -150,7 +152,7 @@ impl Persist {
             })
             .or(defaults.mqtt);
         Settings {
-            people: self.people(),
+            people: self.people(defaults.people),
             part_a: self.blob(PART_A),
             part_b: self.blob(PART_B),
             part_c: self.blob(PART_C),

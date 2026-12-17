@@ -33,6 +33,7 @@ from `nanodrip.env.example`), or from the environment. all of it is optional:
 | `NANODRIP_DEVICE` | name shown in the web UI and used in MQTT topics (default `esp32`) |
 | `NANODRIP_MQTT` | broker as `host:port` |
 | `NANODRIP_MQTT_USER`, `NANODRIP_MQTT_PASS` | broker login |
+| `NANODRIP_NIGHTSCOUT_SECRET` | Nightscout API secret for the first person until changed in the web UI |
 
 build and flash:
 
@@ -119,6 +120,18 @@ reports a trustworthy value, for example during warmup. `clock` is seconds since
 sensor start, `time` is Unix seconds (null until the wall clock is known), `trend`
 is mg/dL per minute.
 
+## Nightscout upload
+
+phone collectors that speak the Nightscout v1 upload API (such as xDrip4iOS)
+can push readings directly to nanodrip instead of pairing the sensor with the
+ESP32. set a unique API secret for each person under "people and sensors" (or
+`NANODRIP_NIGHTSCOUT_SECRET` for the first person at build time), then point the
+app's Nightscout URL at nanodrip with that person's secret. the `api-secret`
+SHA-1 header routes incoming readings to that person's history and MQTT feed.
+iOS apps typically require HTTPS for Nightscout URLs, so put an HTTPS reverse
+proxy (such as Caddy or Tailscale Serve) in front of nanodrip when uploading
+from an iPhone.
+
 ## web UI
 
 | path | content |
@@ -137,6 +150,11 @@ is mg/dL per minute.
 | `POST /api/forget` | forget the pairing `pairing`, or all of `person`'s; `history=delete` drops their readings |
 | `POST /api/assign` | give the history of `sensor` to `person` |
 | `POST /api/target` | set `low` and `high` for `person` |
+| `POST /api/nightscout` | set or clear the Nightscout API `secret` for `person` |
+| `GET /api/v1/status[.json]` | Nightscout status probe |
+| `GET /api/v1/experiments/test` | Nightscout `api-secret` check |
+| `POST /api/v1/entries[.json]` | upload Nightscout `sgv` entries (routed to the person matching `api-secret`) |
+| `POST /api/v1/devicestatus[.json]` | accept uploader status pings with a valid `api-secret` |
 
 `/api/summary` and `/api/readings` take `sensor=<id>` to show one sensor, or
 `person=<id>` to show one person's sensors, and `/api/summary` then uses that
