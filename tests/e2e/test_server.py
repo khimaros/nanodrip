@@ -378,3 +378,17 @@ def test_help_prints_usage_without_creating_data_dir(tmp_path):
         assert "usage:" in res.stdout.lower()
         assert "serve" in res.stdout and "import" in res.stdout and "resync-vm" in res.stdout
         assert not (tmp_path / "data").exists()
+
+
+def test_version_prints_without_creating_data_dir(tmp_path):
+    for argv in (["--version"], ["-V"]):
+        res = subprocess.run(
+            [str(SERVER), *argv],
+            check=False,
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"{argv} failed: {res.stderr}"
+        assert res.stdout.strip().startswith("nanodrip-server ")
+        assert not (tmp_path / "data").exists()

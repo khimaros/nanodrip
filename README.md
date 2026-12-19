@@ -305,10 +305,28 @@ network can read glucose data and change the pairing. keep it on a network you
 trust. WiFi credentials, the pairing key and the certificates sit unencrypted
 in flash.
 
+## releases
+
+bump the manifest versions before tagging (file-only, no git mutations; defaults
+to a minor bump, or pass `LEVEL=patch|minor|major` or `VERSION=X.Y.Z`):
+
+    make bump
+
+pushing a `vX.Y.Z` tag matching `Cargo.toml` and `firmware/Cargo.toml` builds
+and publishes ESP32-S3 firmware images
+(`nanodrip-firmware-<tag>-esp32s3-merged.bin` for a fresh flash at `0x0`, and
+`nanodrip-firmware-<tag>-esp32s3-app.bin` for an in-place upgrade at `0x20000`
+that keeps NVS, `log` and `tags`), static Linux musl `nanodrip-server` archives
+(`x86_64` and `aarch64`), and `SHA256SUMS`. the same targets run locally:
+
+    make release-firmware TAG=v0.1.0
+    make release-server TAG=v0.1.0 SERVER_TARGET=x86_64-unknown-linux-musl
+    make release-checksums
+
 ## development
 
     make test-e2e    # Python tests against an emulated sensor and broker
-    make precommit   # formatting and lints
+    make precommit   # formatting, lints, and release workflow checks
     make clean-build # remove build outputs and test caches
     make clean-intermediates # remove cargo output but the release binaries and firmware
     make clean-deps  # remove the esp-idf checkout (slow to fetch again) and the venv

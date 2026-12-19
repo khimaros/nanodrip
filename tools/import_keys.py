@@ -5,7 +5,7 @@ the qr code holds "xdp2:" plus unpadded base64 of a gzipped list of settings.
 the key is checked here and never printed. it goes to a running device, to a
 gitignored file of firmware build defaults, or both.
 
-    tools/import_keys.py --host 10.1.150.194
+    tools/import_keys.py --host 192.0.2.10
     tools/import_keys.py --out nanodrip-keys.env
 """
 

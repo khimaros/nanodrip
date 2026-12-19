@@ -1,4 +1,4 @@
-const CONFIG_VARS: [&str; 7] = [
+const CONFIG_VARS: [&str; 8] = [
     "NANODRIP_DEVICE",
     "NANODRIP_WIFI_SSID",
     "NANODRIP_WIFI_PASS",
@@ -6,6 +6,7 @@ const CONFIG_VARS: [&str; 7] = [
     "NANODRIP_MQTT",
     "NANODRIP_MQTT_USER",
     "NANODRIP_MQTT_PASS",
+    "NANODRIP_NIGHTSCOUT_SECRET",
 ];
 
 fn main() {

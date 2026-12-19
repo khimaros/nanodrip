@@ -27,14 +27,14 @@ def status(run):
 def test_network_can_be_changed(tmp_path):
     run = Run(Sensor(CODE), tmp_path, args=HTTP)
     assert status(run)["wifi_ssid"] is None
-    assert post(run, {"ssid": "Flax", "password": "correct horse"}) == 200
-    assert status(run)["wifi_ssid"] == "Flax"
+    assert post(run, {"ssid": "HomeNet", "password": "correct horse"}) == 200
+    assert status(run)["wifi_ssid"] == "HomeNet"
     run.close()
 
 
 def test_password_is_never_reported(tmp_path):
     run = Run(Sensor(CODE), tmp_path, args=HTTP)
-    post(run, {"ssid": "Flax", "password": "correct horse"})
+    post(run, {"ssid": "HomeNet", "password": "correct horse"})
     assert "horse" not in json.dumps(status(run))
     run.close()
 
@@ -56,8 +56,8 @@ def test_open_network_has_no_password(tmp_path):
 @pytest.mark.parametrize("form", [
     {"ssid": "", "password": "longenough"},
     {"ssid": "x" * 33, "password": "longenough"},
-    {"ssid": "Flax", "password": "short"},
-    {"ssid": "Flax", "password": "x" * 64},
+    {"ssid": "HomeNet", "password": "short"},
+    {"ssid": "HomeNet", "password": "x" * 64},
 ])
 def test_invalid_network_is_refused(tmp_path, form):
     run = Run(Sensor(CODE), tmp_path, args=HTTP)
@@ -71,7 +71,7 @@ def test_changing_wifi_keeps_the_sensor(tmp_path):
     sensor.key = bytes(range(16))
     save_key(tmp_path, sensor.address, sensor.key)
     run = Run(sensor, tmp_path, args=HTTP).session()
-    assert post(run, {"ssid": "Flax", "password": "longenough"}) == 200
+    assert post(run, {"ssid": "HomeNet", "password": "longenough"}) == 200
     run.session()
     assert sensor.client == []
     assert status(run)["count"] == 1
@@ -80,5 +80,5 @@ def test_changing_wifi_keeps_the_sensor(tmp_path):
 
 def test_changes_need_the_csrf_header(tmp_path):
     run = Run(Sensor(CODE), tmp_path, args=HTTP)
-    assert post(run, {"ssid": "Flax", "password": "longenough"}, guard=False) == 403
+    assert post(run, {"ssid": "HomeNet", "password": "longenough"}, guard=False) == 403
     run.close()

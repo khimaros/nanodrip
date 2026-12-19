@@ -4,17 +4,24 @@ export NANODRIP_MQTT NANODRIP_MQTT_USER NANODRIP_MQTT_PASS NANODRIP_NIGHTSCOUT_S
 
 ESP_EXPORT := .espup-export.sh
 PORT ?= /dev/ttyACM0
+DIST ?= dist
+TAG ?= $(shell git describe --tags --exact-match 2>/dev/null || echo v0.1.0)
+SERVER_TARGET ?= x86_64-unknown-linux-musl
+LEVEL ?= minor
+VERSION ?=
 FIRMWARE := firmware/target/xtensa-esp32s3-espidf/release/nanodrip-firmware
+REMAP := --remap-path-prefix=$(CURDIR)=/src --remap-path-prefix=$(HOME)=/build
+ESP_RELEASE_UNSET := -u NANODRIP_DEVICE -u NANODRIP_WIFI_SSID -u NANODRIP_WIFI_PASS -u NANODRIP_AP_PASS -u NANODRIP_MQTT -u NANODRIP_MQTT_USER -u NANODRIP_MQTT_PASS -u NANODRIP_NIGHTSCOUT_SECRET
 # mise pins RUSTUP_TOOLCHAIN for the host crates, which would hide the esp one.
 # esp-idf also refuses to run from a venv, so it gets the bare mise python, and
 # its esp-clang links an older libxml2 than current distributions ship.
-ESP_PYTHON := $(shell mise where python)/bin
-ESP_LIBS := $(shell mise where conda:libxml2)/lib
-ESP_ENV := . ./$(ESP_EXPORT) && cd firmware && env -u VIRTUAL_ENV PATH="$(ESP_PYTHON):$$PATH" LD_LIBRARY_PATH="$(ESP_LIBS)" RUSTUP_TOOLCHAIN=esp
+ESP_PYTHON = $(shell mise where python)/bin
+ESP_LIBS = $(shell mise where conda:libxml2)/lib
+ESP_ENV = . ./$(ESP_EXPORT) && cd firmware && env -u VIRTUAL_ENV PATH="$(ESP_PYTHON):$$PATH" LD_LIBRARY_PATH="$(ESP_LIBS)" RUSTUP_TOOLCHAIN=esp
 
 # `make clean-build`: cargo's output for the host and the firmware, and the
 # test and lint caches, all made again offline
-CLEAN_BUILD := target firmware/target .pytest_cache .ruff_cache
+CLEAN_BUILD := target firmware/target $(DIST) .pytest_cache .ruff_cache
 # `make clean-intermediates`: these cargo targets less the files at the top of
 # each release/ dir, where $(FIRMWARE) is for `make flash`. the next build
 # compiles every crate again
@@ -30,12 +37,58 @@ build:
 
 toolchain:
 	mise install
+	rustup target add wasm32-unknown-unknown
 	espup install --targets esp32s3 --export-file $(ESP_EXPORT)
 .PHONY: toolchain
 
 firmware:
 	$(ESP_ENV) cargo build --release
 .PHONY: firmware
+
+release-firmware:
+	$(ESP_ENV) env $(ESP_RELEASE_UNSET) \
+		RUSTFLAGS="$(REMAP)" \
+		CARGO_TARGET_XTENSA_ESP32S3_ESPIDF_RUSTFLAGS="--cfg espidf_time64 $(REMAP)" \
+		cargo build --release --locked
+	mkdir -p "$(DIST)"
+	espflash save-image --chip esp32s3 --flash-size 16mb \
+		--partition-table firmware/partitions.csv \
+		--merge --skip-padding --skip-update-check \
+		"$(FIRMWARE)" "$(DIST)/nanodrip-firmware-$(TAG)-esp32s3-merged.bin"
+	espflash save-image --chip esp32s3 --flash-size 16mb \
+		--partition-table firmware/partitions.csv \
+		--skip-update-check \
+		"$(FIRMWARE)" "$(DIST)/nanodrip-firmware-$(TAG)-esp32s3-app.bin"
+.PHONY: release-firmware
+
+release-server:
+	env RUSTFLAGS="$(REMAP)" \
+		CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="rust-lld" \
+		CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-self-contained=yes $(REMAP)" \
+		CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="rust-lld" \
+		CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-self-contained=yes $(REMAP)" \
+		cargo build --release --locked -p nanodrip-server --target "$(SERVER_TARGET)"
+	name="nanodrip-server-$(TAG)-$(SERVER_TARGET)"; \
+		mkdir -p "$(DIST)/$$name" && \
+		cp "target/$(SERVER_TARGET)/release/nanodrip-server" "$(DIST)/$$name/" && \
+		for f in LICENSE README.md; do [ -f "$$f" ] && cp "$$f" "$(DIST)/$$name/"; done && \
+		tar -C "$(DIST)" -czf "$(DIST)/$$name.tar.gz" "$$name" && \
+		rm -rf "$(DIST)/$$name"
+.PHONY: release-server
+
+release-checksums:
+	cd "$(DIST)" && LC_ALL=C sha256sum nanodrip-* > SHA256SUMS
+.PHONY: release-checksums
+
+release: release-firmware
+	$(MAKE) release-server SERVER_TARGET=x86_64-unknown-linux-musl
+	$(MAKE) release-server SERVER_TARGET=aarch64-unknown-linux-musl
+	$(MAKE) release-checksums
+.PHONY: release
+
+bump:
+	python3 tools/bump.py --level "$(LEVEL)" $(if $(VERSION),--version "$(VERSION)",)
+.PHONY: bump
 
 flash: firmware
 	cd firmware && espflash flash --non-interactive --port $(PORT) --partition-table partitions.csv ../$(FIRMWARE)
@@ -58,6 +111,7 @@ precommit:
 	cargo fmt --all --check
 	cargo clippy --all-targets -- -D warnings
 	uv run --with ruff ruff check tests tools
+	python3 -m unittest tests/test_release.py
 .PHONY: precommit
 
 clean-build:

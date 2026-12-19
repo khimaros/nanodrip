@@ -25,6 +25,7 @@ const SERVER_WORKERS: usize = 16;
 use crate::storage::{DataDir, DEFAULT_LOG_SECTORS, DEFAULT_TAG_SECTORS};
 
 const DEFAULT_DEVICE: &str = "nanodrip";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_SITE: &str = "home";
 const DEFAULT_DATA_DIR: &str = "./data";
 const LOOP_WAKE: Duration = Duration::from_secs(5);
@@ -71,12 +72,19 @@ options (also via NANODRIP_* env vars and TZ):
   --vl-import-url <url>       VictoriaLogs jsonline ingest endpoint
   --log-sectors <n>           log.bin sector count (default 4096)
   --tag-sectors <n>           tags.bin sector count (default 64)
+  -V, --version               print version and exit
 ";
 
 fn wants_help() -> bool {
     env::args()
         .skip(1)
         .any(|arg| matches!(arg.as_str(), "-h" | "--help" | "help"))
+}
+
+fn wants_version() -> bool {
+    env::args()
+        .skip(1)
+        .any(|arg| matches!(arg.as_str(), "-V" | "--version"))
 }
 
 struct Flags {
@@ -573,6 +581,10 @@ fn cmd_serve(flags: &Flags, data: &DataDir) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    if wants_version() {
+        println!("nanodrip-server {APP_VERSION}");
+        return Ok(());
+    }
     if wants_help() {
         print!("{USAGE}");
         return Ok(());

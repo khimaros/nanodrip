@@ -19,7 +19,7 @@ pub fn init(tz: Option<&str>) {
 
 /// local wall-clock hour (0..=23) for `unix_secs` in the active timezone.
 pub fn local_hour(unix_secs: u64) -> u8 {
-    let time = unix_secs as libc::time_t;
+    let time = unix_secs as _;
     let mut tm = MaybeUninit::<libc::tm>::zeroed();
     let ptr = unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) };
     if ptr.is_null() {

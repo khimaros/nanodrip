@@ -30,6 +30,7 @@ pub const fn configured(value: Option<&'static str>, default: &'static str) -> &
 }
 
 const DEVICE: &str = configured(option_env!("NANODRIP_DEVICE"), "esp32");
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MQTT_ADDRESS: Option<&str> = option_env!("NANODRIP_MQTT");
 const MQTT_USER: Option<&str> = option_env!("NANODRIP_MQTT_USER");
 const MQTT_PASS: Option<&str> = option_env!("NANODRIP_MQTT_PASS");
@@ -113,7 +114,7 @@ fn main() -> Result<()> {
     thread::Builder::new()
         .stack_size(WEB_STACK)
         .spawn(move || serve(listener, shared))?;
-    log::info!("nanodrip started as {DEVICE}");
+    log::info!("nanodrip v{APP_VERSION} started as {DEVICE}");
     ble::start_watchdog()?;
 
     Radio::new(
