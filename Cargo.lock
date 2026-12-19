@@ -204,11 +204,11 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "nanodrip-analytics"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "nanodrip-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nanodrip-analytics",
  "nanodrip-core",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "nanodrip-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "p256",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "nanodrip-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "nanodrip-analytics",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "nanodrip-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nanodrip-app",
  "nanodrip-core",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "nanodrip-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nanodrip-analytics",
 ]
@@ -368,6 +368,6 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "zeroize"
-version = "1.9.1"
+version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"

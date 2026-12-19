@@ -5,7 +5,7 @@ export NANODRIP_MQTT NANODRIP_MQTT_USER NANODRIP_MQTT_PASS NANODRIP_NIGHTSCOUT_S
 ESP_EXPORT := .espup-export.sh
 PORT ?= /dev/ttyACM0
 DIST ?= dist
-TAG ?= $(shell git describe --tags --exact-match 2>/dev/null || echo v0.1.0)
+TAG ?= $(shell git describe --tags --exact-match 2>/dev/null || python3 -c 'import tomllib; print("v" + tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
 SERVER_TARGET ?= x86_64-unknown-linux-musl
 LEVEL ?= minor
 VERSION ?=
@@ -102,16 +102,23 @@ import-keys:
 	uv run --with opencv-python-headless tools/import_keys.py --host $(HOST)
 .PHONY: import-keys
 
+lint:
+	cargo fmt --all --check
+	cargo clippy --all-targets -- -D warnings
+	uv run --with ruff ruff check tests tools
+.PHONY: lint
+
+test:
+	cargo test --workspace
+	python3 -m unittest tests/test_release.py
+.PHONY: test
+
 test-e2e:
 	cargo build --bin nanodrip-sim --bin nanodrip-server
 	uv run pytest
 .PHONY: test-e2e
 
-precommit:
-	cargo fmt --all --check
-	cargo clippy --all-targets -- -D warnings
-	uv run --with ruff ruff check tests tools
-	python3 -m unittest tests/test_release.py
+precommit: lint test
 .PHONY: precommit
 
 clean-build:
