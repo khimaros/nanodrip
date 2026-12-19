@@ -183,6 +183,14 @@ class ReleaseWorkflowTest(unittest.TestCase):
             self.assertIn('version = "1.0.0"', (root / "Cargo.toml").read_text(encoding="utf-8"))
             self.assertIn('version = "1.0.0"', (root / "firmware/Cargo.toml").read_text(encoding="utf-8"))
 
+    def test_wasm_build_preserves_host_toolchain_and_espup_valid(self):
+        app_build = (ROOT / "crates/nanodrip-app/build.rs").read_text(encoding="utf-8")
+        self.assertIn('== Ok("esp")', app_build, "build.rs must preserve non-esp RUSTUP_TOOLCHAIN")
+        self.assertIn("HOST_RUSTUP_TOOLCHAIN", app_build)
+        self.assertIn("HOST_RUSTUP_TOOLCHAIN", self.makefile)
+        mise = (ROOT / "mise.toml").read_text(encoding="utf-8")
+        self.assertNotIn('"github:esp-rs/espup" = "0.18.0"', mise, "espup 0.18.0 was removed upstream")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,7 @@ ESP_RELEASE_UNSET := -u NANODRIP_DEVICE -u NANODRIP_WIFI_SSID -u NANODRIP_WIFI_P
 # its esp-clang links an older libxml2 than current distributions ship.
 ESP_PYTHON = $(shell mise where python)/bin
 ESP_LIBS = $(shell mise where conda:libxml2)/lib
-ESP_ENV = . ./$(ESP_EXPORT) && cd firmware && env -u VIRTUAL_ENV PATH="$(ESP_PYTHON):$$PATH" LD_LIBRARY_PATH="$(ESP_LIBS)" RUSTUP_TOOLCHAIN=esp
+ESP_ENV = . ./$(ESP_EXPORT) && cd firmware && env -u VIRTUAL_ENV HOST_RUSTUP_TOOLCHAIN="$$RUSTUP_TOOLCHAIN" PATH="$(ESP_PYTHON):$$PATH" LD_LIBRARY_PATH="$(ESP_LIBS)" RUSTUP_TOOLCHAIN=esp
 
 # `make clean-build`: cargo's output for the host and the firmware, and the
 # test and lint caches, all made again offline

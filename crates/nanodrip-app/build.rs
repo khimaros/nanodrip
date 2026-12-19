@@ -23,8 +23,18 @@ raw = rendered.encode("utf-8")
 
 fn host_rustc() -> Command {
     let mut cmd = Command::new("rustc");
-    // clear esp toolchain and target rustflags when building host/esp firmware
-    cmd.env_remove("RUSTUP_TOOLCHAIN");
+    // keep the caller's pinned toolchain (e.g. mise's RUSTUP_TOOLCHAIN=1.99.0),
+    // switching away only when building firmware under the esp fork toolchain.
+    if env::var("RUSTUP_TOOLCHAIN").as_deref() == Ok("esp") {
+        match env::var("HOST_RUSTUP_TOOLCHAIN") {
+            Ok(toolchain) if !toolchain.is_empty() => {
+                cmd.env("RUSTUP_TOOLCHAIN", toolchain);
+            }
+            _ => {
+                cmd.env_remove("RUSTUP_TOOLCHAIN");
+            }
+        }
+    }
     cmd.env_remove("RUSTFLAGS");
     cmd.env_remove("CARGO_ENCODED_RUSTFLAGS");
     cmd
