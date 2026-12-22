@@ -1112,11 +1112,11 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "nanodrip-analytics"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "nanodrip-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "nanodrip-analytics",
  "nanodrip-core",
@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "nanodrip-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "p256",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "nanodrip-firmware"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bstr",

@@ -11,6 +11,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
+NOTES = ROOT / ".github/release-notes.md"
 MAKEFILE = ROOT / "Makefile"
 SHA_USES = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
 FULL_SHA = re.compile(r"^[^@]+@[0-9a-f]{40}$")
@@ -190,6 +191,48 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("HOST_RUSTUP_TOOLCHAIN", self.makefile)
         mise = (ROOT / "mise.toml").read_text(encoding="utf-8")
         self.assertNotIn('"github:esp-rs/espup" = "0.18.0"', mise, "espup 0.18.0 was removed upstream")
+
+    def test_release_notes_and_publish_prepend(self):
+        self.assertTrue(NOTES.is_file(), "missing .github/release-notes.md")
+        notes = NOTES.read_text(encoding="utf-8")
+        self.assertTrue(notes.isascii(), "release-notes.md must be ASCII only")
+        self.assertIn("## install", notes)
+        self.assertIn("## quick start", notes)
+        self.assertIn(
+            "reap install -a 'nanodrip-server-*linux-musl*.tar.gz' github.com/khimaros/nanodrip",
+            notes,
+        )
+        self.assertIn("espflash", notes)
+        self.assertIn("SHA256SUMS", notes)
+        self.assertIsNone(LOCAL_PATH.search(notes), "release-notes.md contains local home path")
+        self.assertIsNone(PRIVATE_LAN.search(notes), "release-notes.md contains private LAN IP")
+
+        publish = self.text.split("\n  publish:", 1)[1]
+        self.assertIn("actions/checkout@", publish, "publish job must checkout .github/release-notes.md")
+        self.assertIn('--notes "$(cat .github/release-notes.md)"', publish)
+        self.assertIn("--generate-notes", publish)
+
+    def test_makefile_standard_targets_and_prerequisites(self):
+        for target in (
+            "build:",
+            "lint:",
+            "test:",
+            "test-e2e:",
+            "precommit:",
+            "bump:",
+            "release:",
+            "clean:",
+            "clean-intermediates:",
+        ):
+            self.assertIn(target, self.makefile, f"missing standard Makefile target {target}")
+        self.assertIn("precommit: lint build test", self.makefile)
+        self.assertIn("firmware: $(ESP_EXPORT)", self.makefile)
+        self.assertIn("release-firmware: $(ESP_EXPORT)", self.makefile)
+        self.assertIn("release: release-checksums", self.makefile)
+        self.assertIn("release-checksums: release-firmware release-server-x86_64 release-server-aarch64", self.makefile)
+        mise = (ROOT / "mise.toml").read_text(encoding="utf-8")
+        self.assertIn("ruff =", mise, "ruff must be pinned in mise.toml")
+        self.assertNotIn("uv run --with ruff", self.makefile, "use mise-pinned ruff instead of unpinned uv --with")
 
 
 if __name__ == "__main__":

@@ -35,17 +35,21 @@ build:
 	cargo build --release
 .PHONY: build
 
+$(ESP_EXPORT):
+	espup install --targets esp32s3 --export-file $(ESP_EXPORT)
+
 toolchain:
 	mise install
 	rustup target add wasm32-unknown-unknown
 	espup install --targets esp32s3 --export-file $(ESP_EXPORT)
 .PHONY: toolchain
 
-firmware:
+firmware: $(ESP_EXPORT)
 	$(ESP_ENV) cargo build --release
 .PHONY: firmware
 
-release-firmware:
+release-firmware: $(ESP_EXPORT)
+	rustup target list --installed | grep -qx wasm32-unknown-unknown || rustup target add wasm32-unknown-unknown
 	$(ESP_ENV) env $(ESP_RELEASE_UNSET) \
 		RUSTFLAGS="$(REMAP)" \
 		CARGO_TARGET_XTENSA_ESP32S3_ESPIDF_RUSTFLAGS="--cfg espidf_time64 $(REMAP)" \
@@ -61,29 +65,40 @@ release-firmware:
 		"$(FIRMWARE)" "$(DIST)/nanodrip-firmware-$(TAG)-esp32s3-app.bin"
 .PHONY: release-firmware
 
-release-server:
+define BUILD_RELEASE_SERVER
+	rustup target list --installed | grep -qx wasm32-unknown-unknown || rustup target add wasm32-unknown-unknown
+	rustup target list --installed | grep -qx "$(1)" || rustup target add "$(1)"
 	env RUSTFLAGS="$(REMAP)" \
 		CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="rust-lld" \
 		CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-self-contained=yes $(REMAP)" \
 		CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="rust-lld" \
 		CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-self-contained=yes $(REMAP)" \
-		cargo build --release --locked -p nanodrip-server --target "$(SERVER_TARGET)"
-	name="nanodrip-server-$(TAG)-$(SERVER_TARGET)"; \
+		cargo build --release --locked -p nanodrip-server --target "$(1)"
+	name="nanodrip-server-$(TAG)-$(1)"; \
 		mkdir -p "$(DIST)/$$name" && \
-		cp "target/$(SERVER_TARGET)/release/nanodrip-server" "$(DIST)/$$name/" && \
+		cp "target/$(1)/release/nanodrip-server" "$(DIST)/$$name/" && \
 		for f in LICENSE README.md; do [ -f "$$f" ] && cp "$$f" "$(DIST)/$$name/"; done && \
 		tar -C "$(DIST)" -czf "$(DIST)/$$name.tar.gz" "$$name" && \
 		rm -rf "$(DIST)/$$name"
+endef
+
+release-server:
+	$(call BUILD_RELEASE_SERVER,$(SERVER_TARGET))
 .PHONY: release-server
 
-release-checksums:
+release-server-x86_64:
+	$(call BUILD_RELEASE_SERVER,x86_64-unknown-linux-musl)
+.PHONY: release-server-x86_64
+
+release-server-aarch64:
+	$(call BUILD_RELEASE_SERVER,aarch64-unknown-linux-musl)
+.PHONY: release-server-aarch64
+
+release-checksums: release-firmware release-server-x86_64 release-server-aarch64
 	cd "$(DIST)" && LC_ALL=C sha256sum nanodrip-* > SHA256SUMS
 .PHONY: release-checksums
 
-release: release-firmware
-	$(MAKE) release-server SERVER_TARGET=x86_64-unknown-linux-musl
-	$(MAKE) release-server SERVER_TARGET=aarch64-unknown-linux-musl
-	$(MAKE) release-checksums
+release: release-checksums
 .PHONY: release
 
 bump:
@@ -102,15 +117,19 @@ import-keys:
 	uv run --with opencv-python-headless tools/import_keys.py --host $(HOST)
 .PHONY: import-keys
 
+media: build
+	python3 tools/capture_media.py
+.PHONY: media
+
 lint:
 	cargo fmt --all --check
 	cargo clippy --all-targets -- -D warnings
-	uv run --with ruff ruff check tests tools
+	ruff check tests tools
 .PHONY: lint
 
 test:
 	cargo test --workspace
-	python3 -m unittest tests/test_release.py
+	python3 -m unittest tests/test_release.py tests/test_media.py
 .PHONY: test
 
 test-e2e:
@@ -118,7 +137,7 @@ test-e2e:
 	uv run pytest
 .PHONY: test-e2e
 
-precommit: lint test
+precommit: lint build test
 .PHONY: precommit
 
 clean-build:
@@ -131,6 +150,7 @@ clean-intermediates:
 		find $$t -regextype posix-extended ! -type d ! -name CACHEDIR.TAG \
 			\( -name '*.d' -o ! -regex "$$t/([^/]+/)?release/[^/]+" \) -delete && \
 		find $$t -mindepth 1 -type d -empty -delete; } || exit 1; done
+	find tests tools -name __pycache__ -type d -prune -exec rm -rf {} +
 .PHONY: clean-intermediates
 
 clean-deps:
